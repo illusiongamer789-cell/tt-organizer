@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+/* Print stylesheet fallback for instant 2-per-A4 portrait printing */
+@page {
+  size: A4 portrait;
+  margin: 8mm;
+}
+
+@media print {
+  body {
+    background: #ffffff;
+  }
+  .print-page {
+    height: 280mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    page-break-after: always;
+  }
+  .print-card {
+    height: 134mm;
+    border: 2px solid #1e3a8a;
+    padding: 6px;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

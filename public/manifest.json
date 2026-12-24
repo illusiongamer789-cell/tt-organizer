@@ -1,0 +1,10 @@
+{
+  "name": "TT Organizer — BDTTC 2026",
+  "short_name": "TT Organizer",
+  "description": "Offline-tolerant Table Tennis Tournament Management System",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#1e3a8a",
+  "icons": []
+}

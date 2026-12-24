@@ -1,0 +1,119 @@
+name: Database Backup (Cloudflare R2) & Supabase Keep-Alive
+
+on:
+  schedule:
+    # Run every 6 hours during peak tournament days / daily keep-alive safety
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tt-organizer-db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup-and-ping:
+    name: pg_dump -> R2 + Supabase Keep-Alive
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DIRECT_URL: ${{ secrets.DIRECT_URL }}
+      SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+    steps:
+      - name: Validate required secrets
+        run: |
+          for var in DATABASE_URL R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET_NAME; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required GitHub secret: $var"
+              exit 1
+            fi
+          done
+
+      - name: Install PostgreSQL 16 client tools & AWS CLI
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client awscli gzip
+
+      - name: Ping Supabase to prevent free-tier inactivity pause
+        run: |
+          PG_TARGET="${DIRECT_URL:-$DATABASE_URL}"
+          echo "Running lightweight SQL keep-alive query..."
+          psql "$PG_TARGET" -v ON_ERROR_STOP=1 -c "SELECT NOW() AS keepalive_ts, count(*) AS tournaments FROM tournaments;" || \
+            psql "$PG_TARGET" -v ON_ERROR_STOP=1 -c "SELECT 1;"
+
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_ANON_KEY" ]; then
+            echo "Pinging Supabase Auth health endpoint..."
+            curl -fsS --max-time 15 \
+              -H "apikey: $SUPABASE_ANON_KEY" \
+              "${SUPABASE_URL%/}/auth/v1/health" | head -c 300
+            echo ""
+          fi
+
+      - name: Create compressed pg_dump snapshot
+        id: dump
+        run: |
+          set -euo pipefail
+          PG_TARGET="${DIRECT_URL:-$DATABASE_URL}"
+          TS="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+          FILE="tt-organizer-bdttc-${TS}.dump"
+          LATEST="tt-organizer-latest.dump"
+
+          pg_dump "$PG_TARGET" \
+            --format=custom \
+            --compress=9 \
+            --no-owner \
+            --no-privileges \
+            --file="$FILE"
+
+          sha256sum "$FILE" > "${FILE}.sha256"
+          cp "$FILE" "$LATEST"
+          ls -lh "$FILE" "${FILE}.sha256"
+
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "timestamp=$TS" >> "$GITHUB_OUTPUT"
+
+      - name: Upload backup to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          MONTH="$(date -u +%Y-%m)"
+          FILE="${{ steps.dump.outputs.file }}"
+          LATEST="${{ steps.dump.outputs.latest }}"
+
+          aws s3 cp "$FILE" "s3://${R2_BUCKET_NAME}/backups/${MONTH}/${FILE}" \
+            --endpoint-url "$ENDPOINT"
+          aws s3 cp "${FILE}.sha256" "s3://${R2_BUCKET_NAME}/backups/${MONTH}/${FILE}.sha256" \
+            --endpoint-url "$ENDPOINT"
+          aws s3 cp "$LATEST" "s3://${R2_BUCKET_NAME}/backups/latest/${LATEST}" \
+            --endpoint-url "$ENDPOINT"
+
+          echo "Uploaded backup ${FILE} to R2 bucket ${R2_BUCKET_NAME}/backups/${MONTH}/"
+
+      - name: Upload backup checksum summary
+        run: |
+          {
+            echo "### DB Backup Complete"
+            echo "- Timestamp: \`${{ steps.dump.outputs.timestamp }}\`"
+            echo "- Archive: \`${{ steps.dump.outputs.file }}\`"
+            echo "- SHA-256: \`$(cut -d' ' -f1 ${{ steps.dump.outputs.file }}.sha256)\`"
+            echo "- Bucket: \`s3://${R2_BUCKET_NAME}/backups/\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up local dump files
+        if: always()
+        run: rm -f tt-organizer-*.dump tt-organizer-*.sha256
