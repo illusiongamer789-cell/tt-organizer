@@ -210,6 +210,17 @@ describe("Phase 3 Public Registration Eligibility & Live Courtboard SSE", () => 
       // verifySupabaseJwt must not throw when URL is malformed
       expect(await verifySupabaseJwt("invalid.jwt.token")).toBeNull();
 
+      // Missing / empty env vars fall back to public project config
+      delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      expect(isSupabaseClientConfigured()).toBe(true);
+      expect(getSupabaseConfig()).toEqual({
+        url: "https://nehqonmxxyllpywwyejl.supabase.co",
+        anonKey: "sb_publishable_HlyVD4BwuADiErHuKXnomQ_eeG-aADN",
+      });
+      expect(getSupabaseConfigError()).toBeNull();
+      expect(getSupabaseBrowserClient()).not.toBeNull();
+
       // Quoted / whitespace-padded URL should sanitize cleanly
       process.env.NEXT_PUBLIC_SUPABASE_URL = '  "https://example.supabase.co/"  ';
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = ' "sb_publishable_test" ';

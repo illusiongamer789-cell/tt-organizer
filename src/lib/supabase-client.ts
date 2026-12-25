@@ -1,6 +1,9 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { UserRole } from "@/lib/auth";
 
+const DEFAULT_SUPABASE_URL = "https://nehqonmxxyllpywwyejl.supabase.co";
+const DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_HlyVD4BwuADiErHuKXnomQ_eeG-aADN";
+
 let browserClient: SupabaseClient | null = null;
 let browserClientKey = "";
 
@@ -29,8 +32,11 @@ function parseSupabaseConfig(): {
   error: string | null;
 } {
   // Keep static process.env.NEXT_PUBLIC_* references so Next.js inlines them at build time
-  const rawUrl = sanitizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_URL);
-  const anonKey = sanitizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+  const rawUrl =
+    sanitizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_URL) || DEFAULT_SUPABASE_URL;
+  const anonKey =
+    sanitizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) ||
+    DEFAULT_SUPABASE_ANON_KEY;
 
   if (!rawUrl || !anonKey) {
     const missing: string[] = [];
