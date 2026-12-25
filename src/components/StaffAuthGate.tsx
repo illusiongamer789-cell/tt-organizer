@@ -7,6 +7,7 @@ import {
   buildStaffAuthHeaders,
   extractRoleFromSupabaseUser,
   getSupabaseBrowserClient,
+  getSupabaseConfigError,
   isLocalDevHeaderModeEnabled,
   isSupabaseClientConfigured,
 } from "@/lib/supabase-client";
@@ -34,6 +35,7 @@ export function StaffAuthGate({
   children,
 }: StaffAuthGateProps) {
   const configured = isSupabaseClientConfigured();
+  const configError = getSupabaseConfigError();
   const allowDev = isLocalDevHeaderModeEnabled();
 
   const [checking, setChecking] = useState(configured);
@@ -70,7 +72,14 @@ export function StaffAuthGate({
       setChecking(false);
     };
 
-    supabase.auth.getSession().then(({ data }) => applySession(data.session));
+    supabase.auth
+      .getSession()
+      .then(({ data }) => applySession(data.session))
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : "Failed to check Supabase session.");
+        setAuth(null);
+        setChecking(false);
+      });
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
       applySession(session);
     });
@@ -83,7 +92,7 @@ export function StaffAuthGate({
     setMsg("");
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
-      setError("Supabase Auth environment variables are not configured.");
+      setError(configError ?? "Supabase Auth environment variables are not configured.");
       return;
     }
     setSubmitting(true);
@@ -102,6 +111,8 @@ export function StaffAuthGate({
         if (otpErr) setError(otpErr.message);
         else setMsg("Magic sign-in link sent. Check your inbox.");
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in request failed.");
     } finally {
       setSubmitting(false);
     }
@@ -109,7 +120,13 @@ export function StaffAuthGate({
 
   const handleSignOut = async () => {
     const supabase = getSupabaseBrowserClient();
-    if (supabase) await supabase.auth.signOut();
+    if (supabase) {
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Clear local state even if remote sign-out fails
+      }
+    }
     setAuth(null);
   };
 
@@ -240,7 +257,11 @@ export function StaffAuthGate({
           <div className="mt-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
             <strong>Supabase Auth not configured.</strong> Set{" "}
             <code>NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
-            <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> in <code>.env.local</code>.
+            <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> in your environment (e.g.{" "}
+            <code>.env.local</code> or Vercel Environment Variables).
+            {configError && (
+              <p className="mt-1.5 font-mono text-[11px] text-amber-800">{configError}</p>
+            )}
           </div>
         )}
 

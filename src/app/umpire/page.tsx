@@ -43,8 +43,13 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
     } catch {
       // Offline mode
     }
-    const db = getOfflineDb();
-    setPendingQueue(await db.mutations.where("status").equals("PENDING").count());
+    try {
+      const db = getOfflineDb();
+      setPendingQueue(await db.mutations.where("status").equals("PENDING").count());
+    } catch {
+      // IndexedDB unavailable or blocked
+      setPendingQueue(0);
+    }
   };
 
   useEffect(() => {
@@ -52,8 +57,12 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
     loadData();
     const onOnline = async () => {
       setOnline(true);
-      const r = await flushOfflineQueue({ headers: auth.headers });
-      setNotice(`Back online — synced ${r.synced}, conflicts ${r.conflicts}.`);
+      try {
+        const r = await flushOfflineQueue({ headers: auth.headers });
+        setNotice(`Back online — synced ${r.synced}, conflicts ${r.conflicts}.`);
+      } catch {
+        setNotice("Back online — sync failed. Please tap Sync to retry.");
+      }
       loadData();
     };
     const onOffline = () => setOnline(false);
@@ -75,60 +84,76 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       .map((g) => `${g.p1.trim()}-${g.p2.trim()}`)
       .join(", ");
 
-    const mut = await enqueueOfflineMutation({
-      endpoint: `/api/v1/matches/${selectedMatch.id}/score`,
-      entityType: "MATCH_SCORE",
-      entityId: selectedMatch.id,
-      expectedVersion: selectedMatch.version,
-      payload: { tournamentId: TOURNAMENT_ID, rawScore },
-    });
+    try {
+      const mut = await enqueueOfflineMutation({
+        endpoint: `/api/v1/matches/${selectedMatch.id}/score`,
+        entityType: "MATCH_SCORE",
+        entityId: selectedMatch.id,
+        expectedVersion: selectedMatch.version,
+        payload: { tournamentId: TOURNAMENT_ID, rawScore },
+      });
 
-    if (online) {
-      const res = await flushOfflineQueue({ headers: auth.headers });
-      setNotice(
-        res.conflicts > 0
-          ? "Conflict detected! Escalated to Chief Referee queue."
-          : res.synced > 0
-            ? `Saved score "${rawScore}" for ${selectedMatch.id}.`
-            : `Queued (${mut.clientMutationId}) — check score format or auth.`,
-      );
-    } else {
-      setNotice(`Offline: queued score "${rawScore}" locally in IndexedDB.`);
+      if (online) {
+        const res = await flushOfflineQueue({ headers: auth.headers });
+        setNotice(
+          res.conflicts > 0
+            ? "Conflict detected! Escalated to Chief Referee queue."
+            : res.synced > 0
+              ? `Saved score "${rawScore}" for ${selectedMatch.id}.`
+              : `Queued (${mut.clientMutationId}) — check score format or auth.`,
+        );
+      } else {
+        setNotice(`Offline: queued score "${rawScore}" locally in IndexedDB.`);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? `Score error: ${err.message}` : "Failed to save score.");
     }
     loadData();
   };
 
   const scoreRubber = async (tieId: string, rubberCode: string) => {
     const rawScore = rubberScores[`${tieId}::${rubberCode}`] ?? "3-0";
-    const res = await fetch(`/api/v1/rubbers/${tieId}::${rubberCode}/score`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...auth.headers },
-      body: JSON.stringify({ tournamentId: TOURNAMENT_ID, tieId, rubberCode, rawScore }),
-    });
-    const data = await res.json();
-    if (!res.ok) setNotice(`Rubber error: ${data.error}`);
-    else {
-      setNotice(
-        `Scored ${rubberCode} (${rawScore}) → Tie ${data.result.rubbersWonA}-${data.result.rubbersWonX}${
-          data.result.deadRubbers.length ? ` · Dead: ${data.result.deadRubbers.join(", ")}` : ""
-        }`,
-      );
-      loadData();
+    try {
+      const res = await fetch(`/api/v1/rubbers/${tieId}::${rubberCode}/score`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...auth.headers },
+        body: JSON.stringify({ tournamentId: TOURNAMENT_ID, tieId, rubberCode, rawScore }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        result?: { rubbersWonA: number; rubbersWonX: number; deadRubbers: string[] };
+      };
+      if (!res.ok || !data.result) {
+        setNotice(`Rubber error: ${data.error ?? `HTTP ${res.status}`}`);
+      } else {
+        setNotice(
+          `Scored ${rubberCode} (${rawScore}) → Tie ${data.result.rubbersWonA}-${data.result.rubbersWonX}${
+            data.result.deadRubbers.length ? ` · Dead: ${data.result.deadRubbers.join(", ")}` : ""
+          }`,
+        );
+        loadData();
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? `Rubber error: ${err.message}` : "Network error scoring rubber.");
     }
   };
 
   const lockTieLineup = async (tieId: string) => {
-    const res = await fetch(`/api/v1/matches/${tieId}/lineup`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...auth.headers },
-      body: JSON.stringify({ tournamentId: TOURNAMENT_ID, action: "LOCK" }),
-    });
-    if (res.ok) {
-      setNotice(`Lineups LOCKED for tie ${tieId}.`);
-      loadData();
-    } else {
-      const err = (await res.json().catch(() => ({}))) as { error?: string };
-      setNotice(err.error ?? "Failed to lock lineups.");
+    try {
+      const res = await fetch(`/api/v1/matches/${tieId}/lineup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...auth.headers },
+        body: JSON.stringify({ tournamentId: TOURNAMENT_ID, action: "LOCK" }),
+      });
+      if (res.ok) {
+        setNotice(`Lineups LOCKED for tie ${tieId}.`);
+        loadData();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setNotice(err.error ?? "Failed to lock lineups.");
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? `Lineup error: ${err.message}` : "Network error locking lineups.");
     }
   };
 
@@ -153,7 +178,12 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
           <button
             type="button"
             onClick={async () => {
-              await flushOfflineQueue({ headers: auth.headers });
+              try {
+                const r = await flushOfflineQueue({ headers: auth.headers });
+                setNotice(`Synced ${r.synced}, conflicts ${r.conflicts}.`);
+              } catch (err) {
+                setNotice(err instanceof Error ? `Sync failed: ${err.message}` : "Sync failed.");
+              }
               loadData();
             }}
             className="flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 hover:bg-slate-50"

@@ -36,13 +36,37 @@ const ROLE_LEVEL: Record<UserRole, number> = {
 let cachedJwksUrl = "";
 let cachedJwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 
+function sanitizeSupabaseUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let value = raw.trim().replace(/^(\\r|\\n)+|(\\r|\\n)+$/g, "").trim();
+  while (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return value.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
 function getSupabaseJwks() {
-  const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? "").replace(/\/+$/, "");
+  const supabaseUrl = sanitizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
   if (!supabaseUrl) return null;
   const jwksUrl = `${supabaseUrl}/auth/v1/.well-known/jwks.json`;
   if (!cachedJwks || cachedJwksUrl !== jwksUrl) {
-    cachedJwksUrl = jwksUrl;
-    cachedJwks = createRemoteJWKSet(new URL(jwksUrl));
+    try {
+      cachedJwks = createRemoteJWKSet(new URL(jwksUrl));
+      cachedJwksUrl = jwksUrl;
+    } catch {
+      return null;
+    }
   }
   return cachedJwks;
 }
@@ -101,7 +125,7 @@ export async function verifySupabaseJwt(
   options?: { customSecret?: string },
 ): Promise<AuthSession | null> {
   const secret = options?.customSecret ?? process.env.SUPABASE_JWT_SECRET;
-  const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? "").replace(/\/+$/, "");
+  const supabaseUrl = sanitizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
   const issuer = supabaseUrl ? `${supabaseUrl}/auth/v1` : undefined;
 
   let payload: JWTPayload | null = null;

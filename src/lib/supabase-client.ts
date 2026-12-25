@@ -2,12 +2,78 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { UserRole } from "@/lib/auth";
 
 let browserClient: SupabaseClient | null = null;
+let browserClientKey = "";
+
+function sanitizeEnvValue(raw: string | undefined): string {
+  if (!raw) return "";
+  let value = raw.trim().replace(/^(\\r|\\n)+|(\\r|\\n)+$/g, "").trim();
+  while (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+export function getSupabaseConfig(): {
+  url: string;
+  anonKey: string;
+} | null {
+  return parseSupabaseConfig().config;
+}
+
+function parseSupabaseConfig(): {
+  config: { url: string; anonKey: string } | null;
+  error: string | null;
+} {
+  // Keep static process.env.NEXT_PUBLIC_* references so Next.js inlines them at build time
+  const rawUrl = sanitizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_URL);
+  const anonKey = sanitizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+
+  if (!rawUrl || !anonKey) {
+    const missing: string[] = [];
+    if (!rawUrl) missing.push("NEXT_PUBLIC_SUPABASE_URL");
+    if (!anonKey) missing.push("NEXT_PUBLIC_SUPABASE_ANON_KEY");
+    return {
+      config: null,
+      error: `Missing ${missing.join(" and ")}.`,
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return {
+      config: null,
+      error: "NEXT_PUBLIC_SUPABASE_URL is not a valid HTTP/HTTPS URL (check for stray quotes, spaces, or missing https://).",
+    };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      config: null,
+      error: `NEXT_PUBLIC_SUPABASE_URL must use http: or https: (got ${parsed.protocol}).`,
+    };
+  }
+
+  return {
+    config: {
+      url: rawUrl.replace(/\/+$/, ""),
+      anonKey,
+    },
+    error: null,
+  };
+}
+
+export function getSupabaseConfigError(): string | null {
+  return parseSupabaseConfig().error;
+}
 
 export function isSupabaseClientConfigured(): boolean {
-  return Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-  );
+  return parseSupabaseConfig().config !== null;
 }
 
 /**
@@ -21,19 +87,24 @@ export function isLocalDevHeaderModeEnabled(): boolean {
 }
 
 export function getSupabaseBrowserClient(): SupabaseClient | null {
-  if (!isSupabaseClientConfigured()) return null;
-  if (!browserClient) {
-    browserClient = createClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
+  const config = parseSupabaseConfig().config;
+  if (!config) return null;
+  const cacheKey = `${config.url}::${config.anonKey}`;
+  if (!browserClient || browserClientKey !== cacheKey) {
+    try {
+      browserClient = createClient(config.url, config.anonKey, {
         auth: {
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: true,
         },
-      },
-    );
+      });
+      browserClientKey = cacheKey;
+    } catch {
+      browserClient = null;
+      browserClientKey = "";
+      return null;
+    }
   }
   return browserClient;
 }

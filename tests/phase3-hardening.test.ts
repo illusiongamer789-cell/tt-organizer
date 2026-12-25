@@ -182,4 +182,55 @@ describe("Phase 3 Public Registration Eligibility & Live Courtboard SSE", () => 
     expect(scored.replayed).toBe(false);
     expect(scored.match.status).toBe("DONE");
   });
+
+  it("sanitizes quoted Supabase URLs, rejects malformed URLs without crashing, and verifies sw.js v2 guards", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const {
+      getSupabaseBrowserClient,
+      getSupabaseConfig,
+      getSupabaseConfigError,
+      isSupabaseClientConfigured,
+    } = await import("../src/lib/supabase-client");
+
+    const origUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const origKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    try {
+      // Malformed / non-http URL must not throw
+      process.env.NEXT_PUBLIC_SUPABASE_URL = "not-a-valid-url";
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "sb_publishable_test";
+      expect(isSupabaseClientConfigured()).toBe(false);
+      expect(getSupabaseBrowserClient()).toBeNull();
+      expect(getSupabaseConfigError()).toMatch(/not a valid HTTP\/HTTPS URL/i);
+
+      process.env.NEXT_PUBLIC_SUPABASE_URL = "ftp://example.supabase.co";
+      expect(isSupabaseClientConfigured()).toBe(false);
+      expect(getSupabaseConfigError()).toMatch(/must use http: or https:/i);
+
+      // verifySupabaseJwt must not throw when URL is malformed
+      expect(await verifySupabaseJwt("invalid.jwt.token")).toBeNull();
+
+      // Quoted / whitespace-padded URL should sanitize cleanly
+      process.env.NEXT_PUBLIC_SUPABASE_URL = '  "https://example.supabase.co/"  ';
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = ' "sb_publishable_test" ';
+      expect(isSupabaseClientConfigured()).toBe(true);
+      expect(getSupabaseConfig()).toEqual({
+        url: "https://example.supabase.co",
+        anonKey: "sb_publishable_test",
+      });
+      expect(getSupabaseConfigError()).toBeNull();
+      expect(getSupabaseBrowserClient()).not.toBeNull();
+    } finally {
+      if (origUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = origUrl;
+      if (origKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = origKey;
+    }
+
+    const swSource = readFileSync(join(process.cwd(), "public", "sw.js"), "utf8");
+    expect(swSource).toContain('CACHE_NAME = "tt-organizer-shell-v2"');
+    expect(swSource).toContain('url.protocol !== "http:" && url.protocol !== "https:"');
+    expect(swSource).toContain("url.origin !== self.location.origin");
+    expect(swSource).toContain('res.type === "basic"');
+  });
 });
