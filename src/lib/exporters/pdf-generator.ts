@@ -545,10 +545,18 @@ export async function generatePressResultPdf(bulletin: PressBulletin): Promise<U
   });
   y -= 54;
 
-  page.drawText(`Mode: ${bulletin.mode}   |   Generated: ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC`, {
+  const subtitle = [bulletin.organiser, bulletin.venue, bulletin.level ? `${bulletin.level} Level` : ""]
+    .filter(Boolean)
+    .join("  |  ");
+  const metaLine = [
+    ...(subtitle ? [subtitle] : []),
+    `Mode: ${bulletin.mode}`,
+    `Generated: ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC`,
+  ].join("   |   ");
+  page.drawText(safePdfText(metaLine, 120), {
     x: MARGIN,
     y,
-    size: 8.5,
+    size: 8.2,
     font,
     color: rgb(0.35, 0.4, 0.5),
   });

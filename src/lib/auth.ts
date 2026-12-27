@@ -308,5 +308,8 @@ export function getRequiredRolesForApi(method: string, pathname: string): UserRo
   if (pathname.includes("/press-results/generate")) {
     return ["DIRECTOR", "CHIEF_REFEREE"];
   }
+  if (m === "POST" && /^\/api\/v1\/tournaments\/?$/.test(pathname)) {
+    return ["DIRECTOR"];
+  }
   return m === "GET" ? ["PUBLIC"] : ["DIRECTOR", "CHIEF_REFEREE"];
 }

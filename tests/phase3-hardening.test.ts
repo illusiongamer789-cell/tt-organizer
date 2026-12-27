@@ -282,4 +282,50 @@ describe("Phase 3 Public Registration Eligibility & Live Courtboard SSE", () => 
     expect(seenAuth).toEqual(["Bearer expired-jwt", "Bearer fresh-jwt"]);
     expect(seenContentTypes).toEqual([null, null]);
   });
+
+  it("supports multi-tournament creation, listing, duplicate slug 409, and neutral dynamic press bulletins", async () => {
+    const {
+      buildAndSavePressResult,
+      createTournamentAsync,
+      getDashboardKPIsAsync,
+      listTournamentsAsync,
+    } = await import("../src/lib/tournament-store");
+
+    const created = await createTournamentAsync({
+      name: "National Ranking Open 2027",
+      slug: "nat-open-2027",
+      organiser: "TTFI",
+      venue: "Indira Gandhi Arena, New Delhi",
+      level: "NATIONAL",
+      mode: "TEAM",
+      tablesCount: 16,
+      startDate: "2027-02-10",
+      endDate: "2027-02-15",
+      playAllRubbersInGroups: true,
+    });
+
+    expect(created.slug).toBe("nat-open-2027");
+    expect(created.level).toBe("NATIONAL");
+    expect(created.playAllRubbersInGroups).toBe(true);
+
+    const list = await listTournamentsAsync();
+    expect(list.some((t) => t.slug === "nat-open-2027")).toBe(true);
+
+    const kpis = await getDashboardKPIsAsync("nat-open-2027");
+    expect(kpis.tournamentName).toBe("National Ranking Open 2027");
+    expect(kpis.organiser).toBe("TTFI");
+    expect(kpis.venue).toBe("Indira Gandhi Arena, New Delhi");
+    expect(kpis.level).toBe("NATIONAL");
+    expect(kpis.tablesCount).toBe(16);
+
+    const bulletin = buildAndSavePressResult("nat-open-2027");
+    expect(bulletin.whatsappMarkdown).toContain("NATIONAL RANKING OPEN 2027");
+    expect(bulletin.whatsappMarkdown).toContain("TTFI");
+    expect(bulletin.whatsappMarkdown).toContain("Indira Gandhi Arena, New Delhi");
+    expect(bulletin.whatsappMarkdown).not.toMatch(/BDTTC|TTAB|SAMA/i);
+
+    await expect(
+      createTournamentAsync({ name: "Duplicate", slug: "nat-open-2027" }),
+    ).rejects.toThrow(/already exists/i);
+  });
 });

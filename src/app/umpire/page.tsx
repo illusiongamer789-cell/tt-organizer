@@ -3,16 +3,19 @@
 import React, { useEffect, useState } from "react";
 import { AppNav } from "@/components/AppNav";
 import { StaffAuthGate, type ActiveStaffAuth } from "@/components/StaffAuthGate";
+import { useTournament } from "@/components/TournamentContext";
+import { useToast } from "@/components/ToastContext";
 import { getOfflineDb } from "@/lib/offline/db";
 import { enqueueOfflineMutation, flushOfflineQueue } from "@/lib/offline/sync-engine";
 import { staffFetch } from "@/lib/supabase-client";
 import type { StoredMatch } from "@/lib/tournament-store";
 import type { TeamTieState } from "@/engine";
-import { Lock, RefreshCw, WifiOff } from "lucide-react";
-
-const TOURNAMENT_ID = "bdttc-2026";
+import { AlertTriangle, Lock, Plus, RefreshCw, WifiOff } from "lucide-react";
 
 function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
+  const { activeSlug, activeTournament } = useTournament();
+  const { pushToast } = useToast();
+
   const [online, setOnline] = useState(true);
   const [pendingQueue, setPendingQueue] = useState(0);
   const [matches, setMatches] = useState<StoredMatch[]>([]);
@@ -27,14 +30,14 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   ]);
   const [rubberScores, setRubberScores] = useState<Record<string, string>>({});
   const [subReason, setSubReason] = useState("");
-  const [notice, setNotice] = useState("");
 
-  const loadData = async (): Promise<boolean> => {
+  const loadData = async (slug = activeSlug): Promise<boolean> => {
+    if (!slug) return false;
     setLoadingMatches(true);
     let ok = false;
     try {
       const res = await staffFetch(
-        `/api/v1/tournaments/${TOURNAMENT_ID}/matches`,
+        `/api/v1/tournaments/${encodeURIComponent(slug)}/matches`,
         { method: "GET", cache: "no-store" },
         { getHeaders: auth.getAuthHeaders },
       );
@@ -77,7 +80,6 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       const db = getOfflineDb();
       setPendingQueue(await db.mutations.where("status").equals("PENDING").count());
     } catch {
-      // IndexedDB unavailable or blocked
       setPendingQueue(0);
     }
     return ok;
@@ -85,18 +87,25 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
 
   useEffect(() => {
     setOnline(navigator.onLine);
-    void loadData();
+    setSelectedMatchId("");
+    void loadData(activeSlug);
     const onOnline = async () => {
       setOnline(true);
       try {
         const r = await flushOfflineQueue({ getHeaders: auth.getAuthHeaders });
-        setNotice(
-          `Back online — synced ${r.synced}, conflicts ${r.conflicts}, failed ${r.failed}.`,
-        );
+        pushToast({
+          variant: r.conflicts > 0 || r.failed > 0 ? "warning" : "success",
+          title: "Back online — queue synced",
+          message: `${r.synced} synced, ${r.conflicts} conflicts, ${r.failed} failed.`,
+        });
       } catch {
-        setNotice("Back online — sync failed. Please tap Sync to retry.");
+        pushToast({
+          variant: "error",
+          title: "Sync failed",
+          message: "Tap Sync to retry.",
+        });
       }
-      await loadData();
+      await loadData(activeSlug);
     };
     const onOffline = () => setOnline(false);
     window.addEventListener("online", onOnline);
@@ -106,7 +115,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       window.removeEventListener("offline", onOffline);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth.accessToken, auth.role]);
+  }, [activeSlug, auth.accessToken, auth.role]);
 
   const selectedMatch = matches.find((m) => m.id === selectedMatchId) ?? null;
 
@@ -123,25 +132,45 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         entityType: "MATCH_SCORE",
         entityId: selectedMatch.id,
         expectedVersion: selectedMatch.version,
-        payload: { tournamentId: TOURNAMENT_ID, rawScore },
+        payload: { tournamentId: activeSlug, rawScore },
       });
 
       if (online) {
         const res = await flushOfflineQueue({ getHeaders: auth.getAuthHeaders });
-        setNotice(
-          res.conflicts > 0
-            ? "Conflict detected! Escalated to Chief Referee queue."
-            : res.synced > 0
-              ? `Saved score "${rawScore}" for ${selectedMatch.id}.`
-              : `Queued (${mut.clientMutationId}) — check score format or auth (${res.failed} failed).`,
-        );
+        if (res.conflicts > 0) {
+          pushToast({
+            variant: "warning",
+            title: "Version conflict detected",
+            message: "Escalated to Chief Referee review queue.",
+          });
+        } else if (res.synced > 0) {
+          pushToast({
+            variant: "success",
+            title: "Score saved",
+            message: `${selectedMatch.id}: ${rawScore}`,
+          });
+        } else {
+          pushToast({
+            variant: "warning",
+            title: "Mutation queued",
+            message: `${mut.clientMutationId} — check score format or auth (${res.failed} failed).`,
+          });
+        }
       } else {
-        setNotice(`Offline: queued score "${rawScore}" locally in IndexedDB.`);
+        pushToast({
+          variant: "info",
+          title: "Saved offline",
+          message: `Queued "${rawScore}" locally in IndexedDB.`,
+        });
       }
     } catch (err) {
-      setNotice(err instanceof Error ? `Score error: ${err.message}` : "Failed to save score.");
+      pushToast({
+        variant: "error",
+        title: "Score error",
+        message: err instanceof Error ? err.message : "Failed to save score.",
+      });
     }
-    await loadData();
+    await loadData(activeSlug);
   };
 
   const scoreRubber = async (tieId: string, rubberCode: string) => {
@@ -152,7 +181,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tournamentId: TOURNAMENT_ID, tieId, rubberCode, rawScore }),
+          body: JSON.stringify({ tournamentId: activeSlug, tieId, rubberCode, rawScore }),
         },
         { getHeaders: auth.getAuthHeaders },
       );
@@ -161,17 +190,27 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         result?: { rubbersWonA: number; rubbersWonX: number; deadRubbers: string[] };
       };
       if (!res.ok || !data.result) {
-        setNotice(`Rubber error (HTTP ${res.status}): ${data.error ?? "Request failed."}`);
+        pushToast({
+          variant: "error",
+          title: `Rubber error (HTTP ${res.status})`,
+          message: data.error ?? "Request failed.",
+        });
       } else {
-        setNotice(
-          `Scored ${rubberCode} (${rawScore}) → Tie ${data.result.rubbersWonA}-${data.result.rubbersWonX}${
+        pushToast({
+          variant: "success",
+          title: `Scored ${rubberCode} (${rawScore})`,
+          message: `Tie ${data.result.rubbersWonA}-${data.result.rubbersWonX}${
             data.result.deadRubbers.length ? ` · Dead: ${data.result.deadRubbers.join(", ")}` : ""
           }`,
-        );
-        await loadData();
+        });
+        await loadData(activeSlug);
       }
     } catch (err) {
-      setNotice(err instanceof Error ? `Rubber error: ${err.message}` : "Network error scoring rubber.");
+      pushToast({
+        variant: "error",
+        title: "Rubber error",
+        message: err instanceof Error ? err.message : "Network error scoring rubber.",
+      });
     }
   };
 
@@ -182,80 +221,93 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tournamentId: TOURNAMENT_ID, action: "LOCK" }),
+          body: JSON.stringify({ tournamentId: activeSlug, action: "LOCK" }),
         },
         { getHeaders: auth.getAuthHeaders },
       );
       if (res.ok) {
-        setNotice(`Lineups LOCKED for tie ${tieId}.`);
-        await loadData();
+        pushToast({ variant: "success", title: "Lineups locked", message: tieId });
+        await loadData(activeSlug);
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setNotice(`Lineup error (HTTP ${res.status}): ${err.error ?? "Failed to lock lineups."}`);
+        pushToast({
+          variant: "error",
+          title: `Lineup error (HTTP ${res.status})`,
+          message: err.error ?? "Failed to lock lineups.",
+        });
       }
     } catch (err) {
-      setNotice(err instanceof Error ? `Lineup error: ${err.message}` : "Network error locking lineups.");
+      pushToast({
+        variant: "error",
+        title: "Lineup error",
+        message: err instanceof Error ? err.message : "Network error locking lineups.",
+      });
     }
   };
 
   return (
-    <main className="mx-auto max-w-5xl space-y-5 p-4 sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+    <main className="mx-auto max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
         <div>
-          <h1 className="text-lg font-bold text-[#0f2447]">Umpire Table Scoring PWA</h1>
-          <p className="text-xs text-slate-600">
-            Game-by-game score entry · Auto-queued to IndexedDB when Wi-Fi drops · Lineup locks &amp; dead-rubber badges.
+          <h1 className="text-lg font-extrabold tracking-tight text-slate-900">
+            Umpire Table Scoring
+          </h1>
+          <p className="text-xs text-slate-500">
+            {activeTournament?.name ?? activeSlug} · Offline-safe IndexedDB queue · Lineup locks &amp; dead rubbers
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs">
           <span
-            className={`flex items-center gap-1 rounded-full px-3 py-1 font-semibold ${
-              pendingQueue > 0 ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-semibold tabular-nums ${
+              pendingQueue > 0
+                ? "bg-amber-50 text-amber-800 ring-1 ring-amber-600/20"
+                : "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-600/20"
             }`}
           >
             {!online && <WifiOff className="h-3.5 w-3.5" />}
-            Queue: {pendingQueue} pending
+            Queue: {pendingQueue}
           </span>
           <button
             type="button"
             onClick={async () => {
               try {
                 const r = await flushOfflineQueue({ getHeaders: auth.getAuthHeaders });
-                const reloaded = await loadData();
-                setNotice(
-                  `Synced ${r.synced}, conflicts ${r.conflicts}, failed ${r.failed}.${
-                    reloaded ? "" : " Match refresh failed — see warning below."
+                const reloaded = await loadData(activeSlug);
+                pushToast({
+                  variant: reloaded && r.failed === 0 && r.conflicts === 0 ? "success" : "warning",
+                  title: "Sync complete",
+                  message: `${r.synced} synced, ${r.conflicts} conflicts, ${r.failed} failed.${
+                    reloaded ? "" : " Match refresh failed."
                   }`,
-                );
+                });
               } catch (err) {
-                setNotice(err instanceof Error ? `Sync failed: ${err.message}` : "Sync failed.");
-                await loadData();
+                pushToast({
+                  variant: "error",
+                  title: "Sync failed",
+                  message: err instanceof Error ? err.message : "Network error.",
+                });
+                await loadData(activeSlug);
               }
             }}
-            className="flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 transition hover:bg-slate-50"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Sync
           </button>
         </div>
       </div>
 
-      {notice && (
-        <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
-          {notice}
-        </div>
-      )}
-
       {loadError && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-          {loadError}
+        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{loadError}</span>
         </div>
       )}
 
-      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-[#0f2447]">
+      <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-sm font-bold text-slate-900">
             Individual Match Score Entry
-            <span className="ml-2 text-xs font-normal text-slate-500">
+            <span className="ml-2 text-xs font-normal text-slate-500 tabular-nums">
               {loadingMatches ? "(loading...)" : `(${matches.length} matches)`}
             </span>
           </h2>
@@ -263,7 +315,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
             value={selectedMatchId}
             onChange={(e) => setSelectedMatchId(e.target.value)}
             disabled={loadingMatches || matches.length === 0}
-            className="max-w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs disabled:opacity-60"
+            className="max-w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60"
           >
             {loadingMatches && matches.length === 0 && (
               <option value="">Loading matches...</option>
@@ -282,14 +334,22 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         </div>
 
         {selectedMatch && (
-          <div className="mt-4 space-y-3">
-            <div className="grid grid-cols-3 items-center rounded-lg bg-slate-100 p-3 text-center text-xs font-semibold">
-              <div>{selectedMatch.p1Name} ({selectedMatch.p1Club})</div>
-              <div className="font-mono text-slate-500">v{selectedMatch.version} · {selectedMatch.status}</div>
-              <div>{selectedMatch.p2Name} ({selectedMatch.p2Club})</div>
+          <div className="mt-4 space-y-4">
+            <div className="grid grid-cols-3 items-center rounded-xl bg-slate-100 p-3.5 text-center text-xs font-semibold text-slate-900">
+              <div>
+                <div>{selectedMatch.p1Name}</div>
+                <div className="text-[11px] font-normal text-slate-500">{selectedMatch.p1Club}</div>
+              </div>
+              <div className="font-mono text-[11px] text-slate-500">
+                v{selectedMatch.version} · {selectedMatch.status}
+              </div>
+              <div>
+                <div>{selectedMatch.p2Name}</div>
+                <div className="text-[11px] font-normal text-slate-500">{selectedMatch.p2Club}</div>
+              </div>
             </div>
 
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               {games.map((g, idx) => (
                 <div key={idx} className="grid grid-cols-3 items-center gap-3 text-xs">
                   <input
@@ -301,7 +361,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
                         prev.map((row, i) => (i === idx ? { ...row, p1: e.target.value } : row)),
                       )
                     }
-                    className="rounded-md border border-slate-300 px-3 py-2 text-center font-mono text-base tabular-nums"
+                    className="rounded-xl border border-slate-300 px-3 py-2.5 text-center font-mono text-lg font-bold tabular-nums outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                   />
                   <div className="text-center font-semibold text-slate-500">Game {idx + 1}</div>
                   <input
@@ -313,7 +373,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
                         prev.map((row, i) => (i === idx ? { ...row, p2: e.target.value } : row)),
                       )
                     }
-                    className="rounded-md border border-slate-300 px-3 py-2 text-center font-mono text-base tabular-nums"
+                    className="rounded-xl border border-slate-300 px-3 py-2.5 text-center font-mono text-lg font-bold tabular-nums outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                   />
                 </div>
               ))}
@@ -323,14 +383,14 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
               <button
                 type="button"
                 onClick={() => setGames((prev) => [...prev, { p1: "", p2: "" }])}
-                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
               >
-                + Add Game
+                <Plus className="h-3.5 w-3.5" /> Add Game
               </button>
               <button
                 type="button"
-                onClick={submitGameScore}
-                className="rounded-md bg-emerald-700 px-5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+                onClick={() => void submitGameScore()}
+                className="rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700"
               >
                 Submit Score (Offline-Safe)
               </button>
@@ -340,21 +400,21 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       </section>
 
       {ties.map((tie) => (
-        <section key={tie.tieId} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+        <section key={tie.tieId} className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div>
-              <h2 className="text-sm font-bold text-[#0f2447]">
+              <h2 className="text-sm font-bold text-slate-900">
                 Team Tie: {tie.tieId} — {tie.teamA?.name} vs {tie.teamX?.name}
               </h2>
-              <div className="text-xs text-slate-600">
-                {tie.format} · Score: <strong className="tabular-nums">{tie.rubbersWonA}-{tie.rubbersWonX}</strong> · Winner: <strong>{tie.winnerTeam?.name ?? "In Progress"}</strong>
+              <div className="text-xs text-slate-500">
+                {tie.format} · Score: <strong className="text-slate-900 tabular-nums">{tie.rubbersWonA}-{tie.rubbersWonX}</strong> · Winner: <strong>{tie.winnerTeam?.name ?? "In Progress"}</strong>
               </div>
             </div>
             <div className="flex items-center gap-2 text-xs">
               <span
-                className={`flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold ${
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold ${
                   tie.lineupA?.status === "LOCKED"
-                    ? "bg-purple-100 text-purple-800"
+                    ? "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-600/20"
                     : "bg-slate-100 text-slate-700"
                 }`}
               >
@@ -364,8 +424,8 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
               <button
                 type="button"
                 disabled={tie.lineupA?.status === "LOCKED"}
-                onClick={() => lockTieLineup(tie.tieId)}
-                className="rounded-md border border-purple-300 bg-purple-50 px-2.5 py-1 font-medium text-purple-800 hover:bg-purple-100 disabled:opacity-40"
+                onClick={() => void lockTieLineup(tie.tieId)}
+                className="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1 font-semibold text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-40"
               >
                 Lock Lineups
               </button>
@@ -379,7 +439,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
               return (
                 <div
                   key={rb.code}
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
                     isDead
                       ? "border-slate-200 bg-slate-100 text-slate-400"
                       : rb.winnerSide
@@ -391,12 +451,12 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
                     <span className="font-mono font-bold">{rb.code}</span>
                     <span>{rb.label}</span>
                     {isDead && (
-                      <span className="rounded bg-slate-700 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+                      <span className="rounded-md bg-slate-700 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
                         DEAD RUBBER
                       </span>
                     )}
                     {rb.winnerSide && !isDead && (
-                      <span className="rounded bg-emerald-700 px-2 py-0.5 text-[10px] font-bold text-white">
+                      <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
                         {rb.winnerSide === 1 ? "A WIN" : "X WIN"} ({rb.rawScore})
                       </span>
                     )}
@@ -410,12 +470,12 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
                         onChange={(e) =>
                           setRubberScores((prev) => ({ ...prev, [key]: e.target.value }))
                         }
-                        className="w-24 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                        className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs"
                       />
                       <button
                         type="button"
-                        onClick={() => scoreRubber(tie.tieId, rb.code)}
-                        className="rounded bg-blue-800 px-2.5 py-1 font-medium text-white hover:bg-blue-900"
+                        onClick={() => void scoreRubber(tie.tieId, rb.code)}
+                        className="rounded-lg bg-indigo-600 px-3 py-1 font-semibold text-white transition hover:bg-indigo-700"
                       >
                         Save
                       </button>
@@ -426,14 +486,14 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
             })}
           </div>
 
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600">
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 text-xs text-slate-600">
             <span>Reserve sub requires Chief Referee override when locked:</span>
             <input
               type="text"
               placeholder="Reason (e.g. injury)"
               value={subReason}
               onChange={(e) => setSubReason(e.target.value)}
-              className="flex-1 rounded border border-slate-300 px-2 py-1 text-xs"
+              className="flex-1 rounded-xl border border-slate-300 px-3 py-1.5 text-xs outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
             />
           </div>
         </section>

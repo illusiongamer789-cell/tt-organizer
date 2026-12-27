@@ -227,6 +227,7 @@ export const tournaments = pgTable(
     organiser: text("organiser").notNull().default(""),
     sponsors: text("sponsors").notNull().default(""),
     venue: text("venue").notNull().default(""),
+    level: text("level").notNull().default("DISTRICT"),
     startDate: date("start_date"),
     endDate: date("end_date"),
     mode: tournamentModeEnum("mode").notNull().default("GROUPS_TO_KO"),

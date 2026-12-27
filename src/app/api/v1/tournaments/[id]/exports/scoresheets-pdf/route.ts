@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
 import { generateScoreSheetsPdf } from "@/lib/exporters/pdf-generator";
-import { getOrCreateTournament } from "@/lib/tournament-store";
+import { listMatchesAndTiesAsync } from "@/lib/tournament-store";
 
 export async function GET(
   request: NextRequest,
@@ -14,12 +14,12 @@ export async function GET(
   ]);
   if (!auth.ok) return auth.response;
   const { id } = await context.params;
-  const t = getOrCreateTournament(id);
+  const data = await listMatchesAndTiesAsync(id);
   const pdf = await generateScoreSheetsPdf(
-    t.name,
-    t.mode,
-    [...t.matches.values()],
-    [...t.teamTies.values()],
+    data.tournament.name,
+    data.tournament.mode,
+    data.matches,
+    data.teamTies,
   );
   return new Response(Buffer.from(pdf), {
     status: 200,

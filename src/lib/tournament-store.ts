@@ -42,7 +42,9 @@ import {
 import type { UserRole } from "@/lib/auth";
 import { publishCourtboardEvent } from "@/lib/realtime";
 import {
+  createTournamentInDb,
   getDbIfConfigured,
+  listTournamentsFromDb,
   persistEntriesToDb,
   persistMatchScoreToDb,
   persistPressResultToDb,
@@ -52,6 +54,11 @@ import {
   selectMatchesAndTiesFromDb,
   updateTournamentSettingsInDb,
 } from "@/db/repository";
+import {
+  slugifyTournamentCode,
+  type TournamentLevel,
+  type TournamentSummary,
+} from "@/lib/tournament-types";
 
 export type TournamentMode = "DIRECT_KO" | "GROUPS_TO_KO" | "TEAM";
 
@@ -124,6 +131,11 @@ export interface StoredTournament {
   name: string;
   organiser: string;
   venue: string;
+  level: TournamentLevel;
+  startDate: string | null;
+  endDate: string | null;
+  upiId: string;
+  payeeName: string;
   mode: TournamentMode;
   tablesCount: number;
   directKoSeeds: number;
@@ -164,6 +176,14 @@ export class ConflictError extends Error {
 export interface DashboardKPIs {
   tournamentId: string;
   tournamentName: string;
+  organiser: string;
+  venue: string;
+  level: TournamentLevel;
+  startDate: string | null;
+  endDate: string | null;
+  tablesCount: number;
+  upiId: string;
+  payeeName: string;
   mode: TournamentMode;
   playAllRubbersInGroups: boolean;
   cards: Array<{ label: string; value: string | number }>;
@@ -206,12 +226,20 @@ function getStoreMap(): Map<string, StoredTournament> {
 }
 
 function createDefaultTournament(id: string): StoredTournament {
+  const isLegacyDefault = id === "bdttc-2026";
   return {
     id,
     slug: id,
-    name: "UTT / Baroda District Table Tennis Championship - 2026",
-    organiser: "TTAB | Under the aegis of GSTTA",
-    venue: "SAMA Indoor Sports Complex, VMSS, Vadodara",
+    name: isLegacyDefault
+      ? "UTT / Baroda District Table Tennis Championship - 2026"
+      : id.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+    organiser: isLegacyDefault ? "TTAB | Under the aegis of GSTTA" : "",
+    venue: isLegacyDefault ? "SAMA Indoor Sports Complex, VMSS, Vadodara" : "",
+    level: "DISTRICT",
+    startDate: isLegacyDefault ? "2026-09-11" : null,
+    endDate: isLegacyDefault ? "2026-09-13" : null,
+    upiId: "",
+    payeeName: "",
     mode: "GROUPS_TO_KO",
     tablesCount: 6,
     directKoSeeds: 8,
@@ -406,6 +434,14 @@ export function getDashboardKPIs(tournamentId: string): DashboardKPIs {
   return {
     tournamentId: t.id,
     tournamentName: t.name,
+    organiser: t.organiser,
+    venue: t.venue,
+    level: t.level,
+    startDate: t.startDate,
+    endDate: t.endDate,
+    tablesCount: t.tablesCount,
+    upiId: t.upiId,
+    payeeName: t.payeeName,
     mode: t.mode,
     playAllRubbersInGroups: t.playAllRubbersInGroups,
     cards,
@@ -1444,6 +1480,11 @@ export function listMatchesAndTies(tournamentId: string) {
       name: t.name,
       venue: t.venue,
       organiser: t.organiser,
+      level: t.level,
+      startDate: t.startDate,
+      endDate: t.endDate,
+      upiId: t.upiId,
+      payeeName: t.payeeName,
       mode: t.mode,
       tablesCount: t.tablesCount,
       playAllRubbersInGroups: t.playAllRubbersInGroups,
@@ -1585,7 +1626,11 @@ export function buildAndSavePressResult(tournamentId: string): PressBulletin {
     ...[...t.bracketsByCat.values()].flat(),
     ...[...t.teamBracketsByCat.values()].flat(),
   ];
-  const bulletin = generatePressBulletin(t.name, t.mode, allNodes);
+  const bulletin = generatePressBulletin(t.name, t.mode, allNodes, {
+    organiser: t.organiser,
+    venue: t.venue,
+    level: t.level,
+  });
   t.latestPressResult = bulletin;
 
   publishCourtboardEvent(t.id, "press.published", {
@@ -1715,6 +1760,148 @@ export async function recordMatchScoreAsync(
     return res;
   }
   return recordMatchScore(tournamentId, matchId, input);
+}
+
+export async function listTournamentsAsync(): Promise<
+  Array<TournamentSummary & { entriesCount: number; matchesCount: number }>
+> {
+  const db = getDbIfConfigured();
+  if (db) {
+    return listTournamentsFromDb(db);
+  }
+  const store = getStoreMap();
+  if (store.size === 0) {
+    getOrCreateTournament("bdttc-2026");
+  }
+  return [...store.values()].map((t) => ({
+    slug: t.slug,
+    name: t.name,
+    organiser: t.organiser,
+    venue: t.venue,
+    level: t.level,
+    mode: t.mode,
+    tablesCount: t.tablesCount,
+    startDate: t.startDate,
+    endDate: t.endDate,
+    playAllRubbersInGroups: t.playAllRubbersInGroups,
+    upiId: t.upiId,
+    payeeName: t.payeeName,
+    entriesCount: t.entries.length,
+    matchesCount: t.matches.size,
+  }));
+}
+
+export async function createTournamentAsync(input: {
+  name: string;
+  slug?: string;
+  organiser?: string;
+  venue?: string;
+  level?: TournamentLevel;
+  mode?: TournamentMode;
+  tablesCount?: number;
+  startDate?: string | null;
+  endDate?: string | null;
+  playAllRubbersInGroups?: boolean;
+  upiId?: string;
+  payeeName?: string;
+}): Promise<TournamentSummary> {
+  const db = getDbIfConfigured();
+  if (db) {
+    return createTournamentInDb(db, input);
+  }
+  const slug = slugifyTournamentCode(input.slug || input.name);
+  if (!slug) {
+    throw new Error("A valid tournament slug or name is required.");
+  }
+  const store = getStoreMap();
+  if (store.has(slug)) {
+    const err = new Error(`Tournament with slug "${slug}" already exists.`) as Error & {
+      status?: number;
+    };
+    err.status = 409;
+    throw err;
+  }
+  const t = createDefaultTournament(slug);
+  t.name = input.name.trim();
+  t.organiser = (input.organiser ?? "").trim();
+  t.venue = (input.venue ?? "").trim();
+  t.level = input.level ?? "DISTRICT";
+  t.mode = input.mode ?? "GROUPS_TO_KO";
+  t.tablesCount = Math.max(1, Math.min(64, Math.floor(input.tablesCount ?? 6)));
+  t.startDate = input.startDate || null;
+  t.endDate = input.endDate || null;
+  t.playAllRubbersInGroups = Boolean(input.playAllRubbersInGroups);
+  t.upiId = (input.upiId ?? "").trim();
+  t.payeeName = (input.payeeName ?? "").trim();
+  store.set(slug, t);
+  return {
+    slug: t.slug,
+    name: t.name,
+    organiser: t.organiser,
+    venue: t.venue,
+    level: t.level,
+    mode: t.mode,
+    tablesCount: t.tablesCount,
+    startDate: t.startDate,
+    endDate: t.endDate,
+    playAllRubbersInGroups: t.playAllRubbersInGroups,
+    upiId: t.upiId,
+    payeeName: t.payeeName,
+  };
+}
+
+export async function buildAndSavePressResultAsync(
+  tournamentId: string,
+): Promise<PressBulletin> {
+  const db = getDbIfConfigured();
+  if (!db) {
+    return buildAndSavePressResult(tournamentId);
+  }
+  const data = await selectMatchesAndTiesFromDb(db, tournamentId);
+  const koNodes: BracketMatchNode[] = data.matches
+    .filter((m) => m.stage !== "STAGE_1_GROUP" && m.stage !== "TEAM_GROUP")
+    .map((m) => ({
+      matchId: m.id,
+      category: m.categoryName,
+      stage: m.stage === "PLAYOFF_3RD" ? "PLAYOFF_3RD" : m.stage === "TEAM_KO" ? "TEAM_KO" : m.stage === "DIRECT_KO" ? "DIRECT_KO" : "STAGE_2_KO",
+      roundNum: m.roundNum,
+      roundLabel: m.roundLabel,
+      matchInRound: 1,
+      drawRef: m.drawRef,
+      slotIndex: 0,
+      p1: m.p1Id ? { id: m.p1Id, name: m.p1Name, clubCanonical: m.p1Club, clubIsIndependent: false, seed: null, srNo: 0 } : null,
+      p2: m.p2Id ? { id: m.p2Id, name: m.p2Name, clubCanonical: m.p2Club, clubIsIndependent: false, seed: null, srNo: 0 } : null,
+      p1Label: m.p1Name,
+      p2Label: m.p2Name,
+      status:
+        m.status === "DONE" || m.status === "WALKOVER" || m.status === "RETIRED" || m.status === "BYE" || m.status === "WAITING" || m.status === "QUEUED" || m.status === "ON_COURT"
+          ? m.status
+          : "WAITING",
+      rawScore: m.rawScore,
+      winnerSide: m.winnerSide,
+      winner:
+        m.winnerSide === 1 && m.p1Id
+          ? { id: m.p1Id, name: m.p1Name, clubCanonical: m.p1Club, clubIsIndependent: false, seed: null, srNo: 0 }
+          : m.winnerSide === 2 && m.p2Id
+            ? { id: m.p2Id, name: m.p2Name, clubCanonical: m.p2Club, clubIsIndependent: false, seed: null, srNo: 0 }
+            : null,
+      nextMatchId: m.nextMatchId,
+      nextSide: m.nextSide,
+      loserNextMatchId: m.loserNextMatchId,
+      loserNextSide: m.loserNextSide,
+    }));
+  const bulletin = generatePressBulletin(
+    data.tournament.name,
+    data.tournament.mode,
+    koNodes,
+    {
+      organiser: data.tournament.organiser,
+      venue: data.tournament.venue,
+      level: data.tournament.level,
+    },
+  );
+  await persistPressResultToDb(db, tournamentId, bulletin).catch(() => {});
+  return bulletin;
 }
 
 // Keep unused Drizzle helpers referenced cleanly for future synchronous commit path

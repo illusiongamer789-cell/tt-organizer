@@ -2,6 +2,9 @@ import type { BracketMatchNode } from "./types";
 
 export interface PressBulletin {
   tournamentName: string;
+  organiser?: string;
+  venue?: string;
+  level?: string;
   mode: "DIRECT_KO" | "GROUPS_TO_KO" | "TEAM";
   rollOfHonour: Array<{
     category: string;
@@ -26,6 +29,7 @@ export function generatePressBulletin(
   tournamentName: string,
   mode: "DIRECT_KO" | "GROUPS_TO_KO" | "TEAM",
   matches: BracketMatchNode[],
+  meta?: { organiser?: string; venue?: string; level?: string },
 ): PressBulletin {
   const rollOfHonour: PressBulletin["rollOfHonour"] = [];
   const keyResults: PressBulletin["keyResults"] = [];
@@ -87,8 +91,15 @@ export function generatePressBulletin(
     }
   }
 
+  const subtitleParts = [
+    meta?.organiser,
+    meta?.venue,
+    meta?.level ? `${meta.level} Level` : "",
+  ].filter(Boolean);
+
   const lines: string[] = [
     `*${tournamentName.toUpperCase()}*`,
+    ...(subtitleParts.length > 0 ? [subtitleParts.join(" · ")] : []),
     `_Official Results Bulletin (${mode})_`,
     "",
   ];
@@ -110,6 +121,9 @@ export function generatePressBulletin(
 
   return {
     tournamentName,
+    organiser: meta?.organiser,
+    venue: meta?.venue,
+    level: meta?.level,
     mode,
     rollOfHonour,
     keyResults,

@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { buildAndSavePressResult } from "@/lib/tournament-store";
+import { buildAndSavePressResultAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -9,6 +9,6 @@ export async function POST(
   const auth = await requireAuthResponse(request.headers, ["DIRECTOR", "CHIEF_REFEREE"]);
   if (!auth.ok) return auth.response;
   const { id } = await context.params;
-  const bulletin = buildAndSavePressResult(id);
+  const bulletin = await buildAndSavePressResultAsync(id);
   return Response.json(bulletin);
 }

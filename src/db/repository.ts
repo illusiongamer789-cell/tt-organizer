@@ -1,4 +1,4 @@
-import { eq, and, inArray, sql } from "drizzle-orm";
+import { eq, and, desc, inArray, isNull, sql } from "drizzle-orm";
 import { createDb, type Database } from "./index";
 import {
   categories,
@@ -36,6 +36,11 @@ import type {
   TournamentMode,
 } from "@/lib/tournament-store";
 import { ConflictError } from "@/lib/tournament-store";
+import {
+  slugifyTournamentCode,
+  type TournamentLevel,
+  type TournamentSummary,
+} from "@/lib/tournament-types";
 
 export function isPostgresConfigured(): boolean {
   return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
@@ -48,8 +53,150 @@ export function getDbIfConfigured(): Database | null {
   return cachedDb;
 }
 
+function normalizeLevel(raw: string | null | undefined): TournamentLevel {
+  const up = String(raw ?? "DISTRICT").toUpperCase();
+  return up === "STATE" || up === "NATIONAL" || up === "OPEN" ? up : "DISTRICT";
+}
+
+function mapTournamentSummary(
+  row: typeof tournaments.$inferSelect,
+): TournamentSummary {
+  return {
+    slug: row.slug,
+    name: row.name,
+    organiser: row.organiser,
+    venue: row.venue,
+    level: normalizeLevel(row.level),
+    mode: row.mode,
+    tablesCount: row.tablesCount,
+    startDate: row.startDate ?? null,
+    endDate: row.endDate ?? null,
+    playAllRubbersInGroups: row.playAllRubbersInGroups,
+    upiId: row.upiId,
+    payeeName: row.payeeName,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function listTournamentsFromDb(
+  db: Database,
+): Promise<Array<TournamentSummary & { entriesCount: number; matchesCount: number }>> {
+  const rows = await db
+    .select()
+    .from(tournaments)
+    .where(isNull(tournaments.archivedAt))
+    .orderBy(desc(tournaments.updatedAt), desc(tournaments.createdAt));
+
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => r.id);
+
+  const [entryCounts, matchCounts] = await Promise.all([
+    db
+      .select({
+        tournamentId: entries.tournamentId,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(entries)
+      .where(inArray(entries.tournamentId, ids))
+      .groupBy(entries.tournamentId),
+    db
+      .select({
+        tournamentId: matches.tournamentId,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(matches)
+      .where(inArray(matches.tournamentId, ids))
+      .groupBy(matches.tournamentId),
+  ]);
+
+  const entryMap = new Map(entryCounts.map((r) => [r.tournamentId, Number(r.count)]));
+  const matchMap = new Map(matchCounts.map((r) => [r.tournamentId, Number(r.count)]));
+
+  return rows.map((row) => ({
+    ...mapTournamentSummary(row),
+    entriesCount: entryMap.get(row.id) ?? 0,
+    matchesCount: matchMap.get(row.id) ?? 0,
+  }));
+}
+
+export async function createTournamentInDb(
+  db: Database,
+  input: {
+    name: string;
+    slug?: string;
+    organiser?: string;
+    venue?: string;
+    level?: TournamentLevel;
+    mode?: TournamentMode;
+    tablesCount?: number;
+    startDate?: string | null;
+    endDate?: string | null;
+    playAllRubbersInGroups?: boolean;
+    upiId?: string;
+    payeeName?: string;
+  },
+): Promise<TournamentSummary> {
+  const slug = slugifyTournamentCode(input.slug || input.name);
+  if (!slug) {
+    throw new Error("A valid tournament slug or name is required.");
+  }
+
+  const existing = await db
+    .select({ id: tournaments.id })
+    .from(tournaments)
+    .where(eq(tournaments.slug, slug))
+    .limit(1);
+  if (existing.length > 0) {
+    const err = new Error(`Tournament with slug "${slug}" already exists.`) as Error & {
+      status?: number;
+    };
+    err.status = 409;
+    throw err;
+  }
+
+  const [inserted] = await db
+    .insert(tournaments)
+    .values({
+      slug,
+      name: input.name.trim(),
+      organiser: (input.organiser ?? "").trim(),
+      venue: (input.venue ?? "").trim(),
+      level: normalizeLevel(input.level),
+      mode: input.mode ?? "GROUPS_TO_KO",
+      tablesCount: Math.max(1, Math.min(64, Math.floor(input.tablesCount ?? 6))),
+      startDate: input.startDate || null,
+      endDate: input.endDate || null,
+      playAllRubbersInGroups: Boolean(input.playAllRubbersInGroups),
+      upiId: (input.upiId ?? "").trim(),
+      payeeName: (input.payeeName ?? "").trim(),
+    })
+    .returning();
+
+  const tournament = inserted!;
+  await db
+    .insert(categories)
+    .values(
+      DEFAULT_CATEGORIES.map((cat) => ({
+        tournamentId: tournament.id,
+        code: cat.code,
+        name: cat.name,
+        eventKind: cat.eventKind,
+        gender: cat.gender,
+        minDob: cat.minDob,
+        maxDob: cat.maxDob,
+        feeInr: cat.feeInr,
+        directKoSeedsOverride: cat.directKoSeedsOverride ?? null,
+        teamFormat: cat.teamFormat ?? null,
+      })),
+    )
+    .onConflictDoNothing();
+
+  return mapTournamentSummary(tournament);
+}
+
 /**
- * Ensures tournament row and default TTAB/BDTTC category catalog exist in PostgreSQL.
+ * Ensures tournament row and default category catalog exist in PostgreSQL.
  */
 export async function ensureTournamentInDb(
   db: Database,
@@ -58,6 +205,7 @@ export async function ensureTournamentInDb(
     name?: string;
     organiser?: string;
     venue?: string;
+    level?: TournamentLevel;
     mode?: "DIRECT_KO" | "GROUPS_TO_KO" | "TEAM";
     tablesCount?: number;
     directKoSeeds?: number;
@@ -76,9 +224,10 @@ export async function ensureTournamentInDb(
       .insert(tournaments)
       .values({
         slug,
-        name: meta?.name ?? "UTT / Baroda District Table Tennis Championship - 2026",
-        organiser: meta?.organiser ?? "TTAB | Under the aegis of GSTTA",
-        venue: meta?.venue ?? "SAMA Indoor Sports Complex, VMSS, Vadodara",
+        name: meta?.name ?? slug.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+        organiser: meta?.organiser ?? "",
+        venue: meta?.venue ?? "",
+        level: normalizeLevel(meta?.level),
         mode: meta?.mode ?? "GROUPS_TO_KO",
         tablesCount: meta?.tablesCount ?? 6,
         directKoSeeds: meta?.directKoSeeds ?? 8,
@@ -682,6 +831,14 @@ export async function selectDashboardKPIsFromDb(
   return {
     tournamentId: t.slug,
     tournamentName: t.name,
+    organiser: t.organiser,
+    venue: t.venue,
+    level: normalizeLevel(t.level),
+    startDate: t.startDate ?? null,
+    endDate: t.endDate ?? null,
+    tablesCount: t.tablesCount,
+    upiId: t.upiId,
+    payeeName: t.payeeName,
     mode: t.mode,
     playAllRubbersInGroups: t.playAllRubbersInGroups,
     cards,
@@ -953,6 +1110,11 @@ export async function selectMatchesAndTiesFromDb(
       name: t.name,
       venue: t.venue,
       organiser: t.organiser,
+      level: normalizeLevel(t.level),
+      startDate: t.startDate ?? null,
+      endDate: t.endDate ?? null,
+      upiId: t.upiId,
+      payeeName: t.payeeName,
       mode: t.mode,
       tablesCount: t.tablesCount,
       playAllRubbersInGroups: t.playAllRubbersInGroups,
