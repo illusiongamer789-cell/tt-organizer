@@ -243,6 +243,14 @@ describe("Phase 3 Public Registration Eligibility & Live Courtboard SSE", () => 
     expect(swSource).toContain('url.protocol !== "http:" && url.protocol !== "https:"');
     expect(swSource).toContain("url.origin !== self.location.origin");
     expect(swSource).toContain('res.type === "basic"');
+
+    const { getRequiredRolesForApi } = await import("../src/lib/auth");
+    expect(
+      getRequiredRolesForApi("GET", "/api/v1/tournaments/bdttc-2026/imports/template"),
+    ).toEqual(["PUBLIC"]);
+    expect(
+      getRequiredRolesForApi("POST", "/api/v1/tournaments/bdttc-2026/imports/commit"),
+    ).toEqual(["DIRECTOR", "CHIEF_REFEREE", "REGISTRATION_DESK"]);
   });
 
   it("staffFetch attaches Bearer JWT, preserves FormData Content-Type, and retries once on 401 after refresh", async () => {

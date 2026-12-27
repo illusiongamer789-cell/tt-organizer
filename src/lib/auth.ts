@@ -287,6 +287,7 @@ export function getRequiredRolesForApi(method: string, pathname: string): UserRo
   if (m === "GET" && pathname.includes("/exports/")) {
     return ["DIRECTOR", "CHIEF_REFEREE", "REGISTRATION_DESK"];
   }
+  if (m === "GET" && pathname.includes("/imports/template")) return ["PUBLIC"];
   if (pathname.includes("/imports/")) {
     return ["DIRECTOR", "CHIEF_REFEREE", "REGISTRATION_DESK"];
   }

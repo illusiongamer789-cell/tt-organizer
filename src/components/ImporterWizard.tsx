@@ -2,7 +2,6 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
@@ -10,10 +9,10 @@ import {
   Code2,
   Download,
   FileSpreadsheet,
+  Loader2,
   Lock,
   ShieldCheck,
   Upload,
-  XCircle,
 } from "lucide-react";
 import { DEFAULT_CATEGORIES } from "@/config/categories";
 import {
@@ -52,6 +51,7 @@ interface LastImportRecord {
   skippedCount: number;
   placeholdersCreatedCount: number;
   existingEntriesPreserved: number;
+  elapsedMs?: number;
 }
 
 type DiagnosticFilter = "ALL" | "VALID" | "WARNING" | "MERGE" | "ERROR";
@@ -208,7 +208,18 @@ export function ImporterWizard({
   const [unmatchedPolicy, setUnmatchedPolicy] = useState<"SKIP" | "CREATE_PLACEHOLDER">("SKIP");
   const [confirmGuardrail, setConfirmGuardrail] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [commitElapsedMs, setCommitElapsedMs] = useState(0);
   const [lastImport, setLastImport] = useState<LastImportRecord | null>(null);
+
+  useEffect(() => {
+    if (!committing) return;
+    const started = Date.now();
+    setCommitElapsedMs(0);
+    const id = window.setInterval(() => {
+      setCommitElapsedMs(Date.now() - started);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [committing]);
 
   // Sync persisted last-import summary per tournament slug
   useEffect(() => {
@@ -344,6 +355,7 @@ export function ImporterWizard({
 
   const handleCommit = async () => {
     if (!file || !activeSheet) return;
+    const startedAt = Date.now();
     setCommitting(true);
     try {
       const form = new FormData();
@@ -390,6 +402,7 @@ export function ImporterWizard({
         return;
       }
 
+      const elapsedMs = Date.now() - startedAt;
       const record: LastImportRecord = {
         timestamp: data.committedAt ?? new Date().toISOString(),
         fileName: file.name,
@@ -400,6 +413,7 @@ export function ImporterWizard({
         skippedCount: data.skippedCount ?? 0,
         placeholdersCreatedCount: data.placeholdersCreatedCount ?? 0,
         existingEntriesPreserved: data.existingEntriesPreserved ?? 0,
+        elapsedMs,
       };
       setLastImport(record);
       try {
@@ -408,12 +422,13 @@ export function ImporterWizard({
         // Ignore storage quota errors
       }
 
+      const elapsedLabel = `${(elapsedMs / 1000).toFixed(1)}s`;
       const msg =
         kind === "ranking"
-          ? `Updated ${record.updatedEntriesCount} seed(s), ${record.placeholdersCreatedCount} placeholder(s), ${record.existingEntriesPreserved} active entries preserved.`
-          : `${record.newEntriesCount} new, ${record.updatedEntriesCount} updated, ${record.skippedCount} skipped.`;
+          ? `${record.updatedEntriesCount} seeds updated, ${record.placeholdersCreatedCount} placeholders, ${record.existingEntriesPreserved} preserved (${elapsedLabel}).`
+          : `${record.newEntriesCount} new, ${record.updatedEntriesCount} updated, ${record.skippedCount} skipped (${elapsedLabel}).`;
 
-      pushToast({ variant: "success", title: "Import committed safely", message: msg });
+      pushToast({ variant: "success", title: "Import committed", message: msg });
       await onCommitted();
     } catch (err) {
       pushToast({
@@ -487,21 +502,14 @@ export function ImporterWizard({
   };
 
   return (
-    <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-7">
+    <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs lg:col-span-7">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
-            <FileSpreadsheet className="h-4.5 w-4.5" />
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
+            <FileSpreadsheet className="h-4 w-4" />
           </div>
-          <div>
-            <h2 className="text-sm font-bold text-slate-900">
-              Tournament Intake Importer
-            </h2>
-            <p className="text-[11px] text-slate-500">
-              Multi-sheet Excel / CSV · Alias auto-mapping · Safe merge diff
-            </p>
-          </div>
+          <h2 className="text-sm font-bold text-slate-900">Import Entries / Rankings</h2>
         </div>
 
         <select
@@ -513,7 +521,7 @@ export function ImporterWizard({
             setDiff(null);
             if (file && sheets.length > 0) setStep(2);
           }}
-          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+          className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
         >
           <option value="entries">Entries (Matrix / Flat)</option>
           <option value="ranking">Ranking / Seeding</option>
@@ -523,50 +531,50 @@ export function ImporterWizard({
 
       {/* Persisted Last-Import Summary */}
       {lastImport && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-[11px] text-emerald-900">
-          <div className="flex items-center gap-2">
-            <Clock className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-            <span>
-              <strong>Last import:</strong> {lastImport.fileName} ({lastImport.kind}, sheet{" "}
-              <em>{lastImport.sheetName}</em>) —{" "}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-[11px] text-emerald-900">
+          <div className="flex items-center gap-1.5 truncate">
+            <Clock className="h-3 w-3 shrink-0 text-emerald-600" />
+            <span className="truncate">
+              <strong>{lastImport.fileName}</strong> ·{" "}
               {lastImport.kind === "ranking"
-                ? `${lastImport.updatedEntriesCount} seeds updated, ${lastImport.existingEntriesPreserved} entries preserved`
-                : `${lastImport.newEntriesCount} new, ${lastImport.updatedEntriesCount} updated, ${lastImport.skippedCount} skipped`}
+                ? `${lastImport.updatedEntriesCount} seeds, ${lastImport.existingEntriesPreserved} preserved`
+                : `${lastImport.newEntriesCount} new, ${lastImport.updatedEntriesCount} upd, ${lastImport.skippedCount} skip`}
+              {lastImport.elapsedMs ? ` · ${(lastImport.elapsedMs / 1000).toFixed(1)}s` : ""}
             </span>
           </div>
-          <span className="text-emerald-700 tabular-nums">
-            {new Date(lastImport.timestamp).toLocaleString()}
+          <span className="shrink-0 text-[10px] text-emerald-700 tabular-nums">
+            {new Date(lastImport.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
           </span>
         </div>
       )}
 
       {!canPreviewImport ? (
-        <div className="mt-5 flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 px-6 py-10 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
-            <Lock className="h-5 w-5" />
+        <div className="mt-4 flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-6 py-8 text-center">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
+            <Lock className="h-4.5 w-4.5" />
           </div>
-          <h3 className="mt-3 text-sm font-bold text-slate-900">
-            Sign in to preview &amp; import
+          <h3 className="mt-2.5 text-sm font-bold text-slate-900">
+            Sign in to import
           </h3>
-          <p className="mt-1 max-w-xs text-xs text-slate-500">
-            Director, Chief Referee, or Registration Desk credentials are required to run multi-step Excel/CSV intake.
+          <p className="mt-1 text-xs text-slate-500">
+            Staff access required to upload and merge Excel/CSV sheets.
           </p>
           <button
             type="button"
             onClick={onRequireSignIn}
-            className="mt-4 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700"
+            className="mt-3 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700"
           >
-            Sign In to Continue
+            Sign In
           </button>
         </div>
       ) : (
-        <div className="mt-4 space-y-4">
+        <div className="mt-3 space-y-3">
           {/* 3-Step Bar */}
-          <div className="grid grid-cols-3 gap-2 text-[11px] font-semibold">
+          <div className="grid grid-cols-3 gap-1.5 text-[11px] font-semibold">
             {[
-              { id: 1 as const, label: "1. Upload & Sheet" },
-              { id: 2 as const, label: "2. Map & Validate" },
-              { id: 3 as const, label: "3. Review Diff & Commit" },
+              { id: 1 as const, label: "1. Upload" },
+              { id: 2 as const, label: "2. Map" },
+              { id: 3 as const, label: "3. Commit" },
             ].map((s) => {
               const active = step === s.id;
               const done = step > s.id;
@@ -578,7 +586,7 @@ export function ImporterWizard({
                   type="button"
                   disabled={!clickable}
                   onClick={() => clickable && setStep(s.id)}
-                  className={`rounded-xl px-2.5 py-2 text-center transition ${
+                  className={`rounded-lg px-2 py-1.5 text-center transition ${
                     active
                       ? "bg-indigo-600 text-white shadow-xs"
                       : done
@@ -594,20 +602,21 @@ export function ImporterWizard({
 
           {/* STEP 1: Upload & Worksheet Selection */}
           {step === 1 && (
-            <div className="space-y-3">
-              <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-slate-50/60 px-4 py-7 text-center transition hover:border-indigo-400 hover:bg-indigo-50/30">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white text-indigo-600 shadow-xs ring-1 ring-slate-200/80">
-                  <Upload className="h-4.5 w-4.5" />
+            <div className="space-y-2.5">
+              <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-slate-50/60 px-4 py-6 text-center transition hover:border-indigo-400 hover:bg-indigo-50/30">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-white text-indigo-600 shadow-xs ring-1 ring-slate-200/80">
+                  {inspecting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
                 </div>
                 <div className="text-xs font-semibold text-slate-800">
                   {inspecting
-                    ? "Scanning workbook sheets & headers..."
+                    ? "Scanning sheets & headers..."
                     : file
-                      ? `Loaded: ${file.name} (click to replace)`
-                      : "Drop or choose .xlsx, .xls, or .csv file"}
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  Supports multi-tab workbooks, matrix entry forms, flat exports, TTFI/state rankings &amp; team rosters
+                      ? `${file.name} (replace)`
+                      : "Choose .xlsx, .xls, or .csv"}
                 </div>
                 <input
                   type="file"
@@ -619,8 +628,8 @@ export function ImporterWizard({
               </label>
 
               {/* Sample Template Downloads */}
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3.5 py-2.5 text-[11px]">
-                <span className="font-semibold text-slate-600">Download Sample Template:</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-[11px]">
+                <span className="font-semibold text-slate-500">Templates</span>
                 <div className="flex flex-wrap gap-1.5">
                   {(["entries", "ranking", "team_rosters"] as const).map((tplKind) => (
                     <span key={tplKind} className="inline-flex overflow-hidden rounded-lg border border-slate-200 bg-white">
@@ -959,11 +968,11 @@ export function ImporterWizard({
               </div>
 
               {/* Safe Merge Guarantee & Guardrail Confirmation */}
-              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs">
                 <div className="flex items-center gap-2 font-medium text-emerald-800">
-                  <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-                  <span>
-                    Safe Merge enabled — existing entries, payments, and non-null seeds are preserved.
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  <span className="text-[11px]">
+                    Safe merge — preserves existing entries, payments &amp; seeds.
                   </span>
                 </div>
                 {needsGuardrailCheck && (
@@ -975,39 +984,61 @@ export function ImporterWizard({
                     />
                     <span>
                       {kind === "ranking" && unmatchedPolicy === "CREATE_PLACEHOLDER"
-                        ? `I confirm creating ${diff.unmatchedCount} placeholder entry row(s) flagged for review.`
-                        : `I confirm committing valid rows and skipping ${diff.blockingErrorCount} blocking error row(s).`}
+                        ? `Create ${diff.unmatchedCount} placeholder row(s) flagged for review.`
+                        : `Commit valid rows and skip ${diff.blockingErrorCount} error row(s).`}
                     </span>
                   </label>
                 )}
               </div>
 
+              {/* Live Commit Progress Bar */}
+              {committing && (
+                <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-900">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                      Committing batch to database…
+                    </span>
+                    <span className="font-mono tabular-nums text-indigo-700">
+                      {(commitElapsedMs / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-indigo-100">
+                    <div className="h-full w-2/3 animate-pulse rounded-full bg-indigo-600" />
+                  </div>
+                </div>
+              )}
+
               {/* Actions */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
+                  disabled={committing}
                   onClick={() => setStep(2)}
-                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
-                  <ArrowLeft className="h-3.5 w-3.5" /> Back to Mapping
+                  <ArrowLeft className="h-3.5 w-3.5" /> Back
                 </button>
 
                 <button
                   type="button"
                   disabled={committing || (needsGuardrailCheck && !confirmGuardrail)}
                   onClick={() => void handleCommit()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {committing ? (
-                    "Committing..."
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Committing… {(commitElapsedMs / 1000).toFixed(1)}s
+                    </>
                   ) : (
                     <>
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       {kind === "ranking"
-                        ? `Apply ${diff.updatedCount} Seed Update(s)`
+                        ? `Apply ${diff.updatedCount} Seed(s)`
                         : kind === "team_rosters"
-                          ? `Commit ${diff.newCount} Valid Team(s)`
-                          : `Commit ${diff.newCount + diff.updatedCount} Entry Row(s)`}
+                          ? `Commit ${diff.newCount} Team(s)`
+                          : `Commit ${diff.newCount + diff.updatedCount} Row(s)`}
                     </>
                   )}
                 </button>
@@ -1015,8 +1046,8 @@ export function ImporterWizard({
 
               {/* Collapsible raw JSON */}
               <details className="rounded-xl border border-slate-200 bg-slate-50">
-                <summary className="flex cursor-pointer items-center gap-1.5 px-3 py-2 text-[11px] font-medium text-slate-600 hover:text-slate-900">
-                  <Code2 className="h-3.5 w-3.5" /> View raw JSON diff output
+                <summary className="flex cursor-pointer items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-500 hover:text-slate-800">
+                  <Code2 className="h-3.5 w-3.5" /> Raw JSON
                 </summary>
                 <pre className="max-h-48 overflow-auto rounded-b-xl bg-slate-900 p-3 text-[11px] text-slate-100">
                   {rawJson}
