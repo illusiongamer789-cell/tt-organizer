@@ -244,4 +244,42 @@ describe("Phase 3 Public Registration Eligibility & Live Courtboard SSE", () => 
     expect(swSource).toContain("url.origin !== self.location.origin");
     expect(swSource).toContain('res.type === "basic"');
   });
+
+  it("staffFetch attaches Bearer JWT, preserves FormData Content-Type, and retries once on 401 after refresh", async () => {
+    const { staffFetch } = await import("../src/lib/supabase-client");
+
+    const seenAuth: string[] = [];
+    const seenContentTypes: Array<string | null> = [];
+    let callCount = 0;
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      callCount++;
+      const headers = new Headers(init?.headers);
+      seenAuth.push(headers.get("Authorization") ?? "");
+      seenContentTypes.push(headers.get("Content-Type"));
+      if (callCount === 1) {
+        return new Response(JSON.stringify({ error: "expired" }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ dryRun: true }), { status: 200 });
+    };
+
+    const form = new FormData();
+    form.append("kind", "entries");
+
+    const res = await staffFetch(
+      "/api/v1/tournaments/bdttc-2026/imports/preview",
+      { method: "POST", body: form },
+      {
+        fetchImpl: mockFetch,
+        getHeaders: async (opts) => ({
+          Authorization: opts?.forceRefresh ? "Bearer fresh-jwt" : "Bearer expired-jwt",
+        }),
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(callCount).toBe(2);
+    expect(seenAuth).toEqual(["Bearer expired-jwt", "Bearer fresh-jwt"]);
+    expect(seenContentTypes).toEqual([null, null]);
+  });
 });

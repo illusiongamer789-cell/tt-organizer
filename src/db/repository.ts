@@ -88,22 +88,30 @@ export async function ensureTournamentInDb(
     tournament = inserted!;
   }
 
-  // Upsert default category catalog idempotently
-  for (const cat of DEFAULT_CATEGORIES) {
+  // Check existing category codes in one query; batch-insert only missing defaults
+  const existingCats = await db
+    .select({ code: categories.code })
+    .from(categories)
+    .where(eq(categories.tournamentId, tournament.id));
+  const existingCodes = new Set(existingCats.map((c) => c.code));
+  const missingCats = DEFAULT_CATEGORIES.filter((cat) => !existingCodes.has(cat.code));
+  if (missingCats.length > 0) {
     await db
       .insert(categories)
-      .values({
-        tournamentId: tournament.id,
-        code: cat.code,
-        name: cat.name,
-        eventKind: cat.eventKind,
-        gender: cat.gender,
-        minDob: cat.minDob,
-        maxDob: cat.maxDob,
-        feeInr: cat.feeInr,
-        directKoSeedsOverride: cat.directKoSeedsOverride ?? null,
-        teamFormat: cat.teamFormat ?? null,
-      })
+      .values(
+        missingCats.map((cat) => ({
+          tournamentId: tournament.id,
+          code: cat.code,
+          name: cat.name,
+          eventKind: cat.eventKind,
+          gender: cat.gender,
+          minDob: cat.minDob,
+          maxDob: cat.maxDob,
+          feeInr: cat.feeInr,
+          directKoSeedsOverride: cat.directKoSeedsOverride ?? null,
+          teamFormat: cat.teamFormat ?? null,
+        })),
+      )
       .onConflictDoNothing();
   }
 

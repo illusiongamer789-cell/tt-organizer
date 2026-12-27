@@ -65,10 +65,18 @@ export async function flushOfflineQueue(
     db?: TTOrganizerOfflineDb;
     fetchImpl?: typeof fetch;
     headers?: Record<string, string>;
+    getHeaders?: (opts?: { forceRefresh?: boolean }) => Promise<Record<string, string>>;
   } = {},
 ): Promise<FlushResult> {
   const db = options.db ?? getOfflineDb();
   const fetchFn = options.fetchImpl ?? fetch;
+
+  const resolveHeaders = async (forceRefresh = false): Promise<Record<string, string>> => {
+    if (options.getHeaders) {
+      return options.getHeaders({ forceRefresh });
+    }
+    return options.headers ?? {};
+  };
 
   const pending = await db.mutations
     .where("status")
@@ -91,18 +99,28 @@ export async function flushOfflineQueue(
     });
 
     try {
-      const res = await fetchFn(mut.endpoint, {
-        method: mut.method,
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": mut.clientMutationId,
-          ...(options.headers ?? {}),
-        },
-        body: JSON.stringify({
-          ...mut.payload,
-          clientMutationId: mut.clientMutationId,
-        }),
-      });
+      const authHeaders = await resolveHeaders(false);
+      const sendReq = (hdrs: Record<string, string>) =>
+        fetchFn(mut.endpoint, {
+          method: mut.method,
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": mut.clientMutationId,
+            ...hdrs,
+          },
+          body: JSON.stringify({
+            ...mut.payload,
+            clientMutationId: mut.clientMutationId,
+          }),
+        });
+
+      let res = await sendReq(authHeaders);
+      if (res.status === 401 && options.getHeaders) {
+        const refreshed = await resolveHeaders(true);
+        if (refreshed.Authorization && refreshed.Authorization !== authHeaders.Authorization) {
+          res = await sendReq(refreshed);
+        }
+      }
 
       if (res.ok) {
         await db.mutations.update(mut.id, {
@@ -172,6 +190,7 @@ export async function resolveConflictMutation(
     db?: TTOrganizerOfflineDb;
     fetchImpl?: typeof fetch;
     headers?: Record<string, string>;
+    getHeaders?: (opts?: { forceRefresh?: boolean }) => Promise<Record<string, string>>;
   } = {},
 ): Promise<{ ok: boolean; error?: string }> {
   const db = options.db ?? getOfflineDb();
@@ -193,20 +212,33 @@ export async function resolveConflictMutation(
 
   const fetchFn = options.fetchImpl ?? fetch;
   const overrideMutationId = generateClientMutationId("override");
-  const res = await fetchFn(mut.endpoint, {
-    method: mut.method,
-    headers: {
-      "Content-Type": "application/json",
-      "Idempotency-Key": overrideMutationId,
-      ...(options.headers ?? {}),
-    },
-    body: JSON.stringify({
-      ...mut.payload,
-      forceOverride: true,
-      reason: options.reason.trim(),
-      clientMutationId: overrideMutationId,
-    }),
-  });
+  const initialHeaders = options.getHeaders
+    ? await options.getHeaders({ forceRefresh: false })
+    : (options.headers ?? {});
+
+  const sendOverride = (hdrs: Record<string, string>) =>
+    fetchFn(mut.endpoint, {
+      method: mut.method,
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": overrideMutationId,
+        ...hdrs,
+      },
+      body: JSON.stringify({
+        ...mut.payload,
+        forceOverride: true,
+        reason: options.reason!.trim(),
+        clientMutationId: overrideMutationId,
+      }),
+    });
+
+  let res = await sendOverride(initialHeaders);
+  if (res.status === 401 && options.getHeaders) {
+    const refreshed = await options.getHeaders({ forceRefresh: true });
+    if (refreshed.Authorization && refreshed.Authorization !== initialHeaders.Authorization) {
+      res = await sendOverride(refreshed);
+    }
+  }
 
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };

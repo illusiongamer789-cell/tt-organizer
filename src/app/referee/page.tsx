@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { AppNav } from "@/components/AppNav";
 import { StaffAuthGate, type ActiveStaffAuth } from "@/components/StaffAuthGate";
+import { staffFetch } from "@/lib/supabase-client";
 import { Wrench, Send, Copy, Check } from "lucide-react";
 
 const TOURNAMENT_ID = "bdttc-2026";
@@ -14,11 +15,6 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   const [whatsapp, setWhatsapp] = useState<string>("");
   const [copied, setCopied] = useState(false);
 
-  const reqHeaders = {
-    "Content-Type": "application/json",
-    ...auth.headers,
-  };
-
   const runBulkScore = async () => {
     const scores = bulkText
       .split(/\r?\n/)
@@ -28,23 +24,41 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         const [matchId, rawScore] = line.split(/[|,]/).map((s) => s.trim());
         return { matchId: matchId ?? "", rawScore: rawScore ?? "" };
       });
-    const res = await fetch("/api/v1/matches/bulk-score", {
-      method: "POST",
-      headers: reqHeaders,
-      body: JSON.stringify({ tournamentId: TOURNAMENT_ID, scores }),
-    });
-    setOutput(JSON.stringify(await res.json(), null, 2));
+    try {
+      const res = await staffFetch(
+        "/api/v1/matches/bulk-score",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tournamentId: TOURNAMENT_ID, scores }),
+        },
+        { getHeaders: auth.getAuthHeaders },
+      );
+      setOutput(JSON.stringify(await res.json().catch(() => ({ error: `HTTP ${res.status}` })), null, 2));
+    } catch (err) {
+      setOutput(JSON.stringify({ error: err instanceof Error ? err.message : "Network error." }, null, 2));
+    }
   };
 
   const triggerAction = async (url: string, body: Record<string, unknown>) => {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: reqHeaders,
-      body: JSON.stringify({ tournamentId: TOURNAMENT_ID, ...body }),
-    });
-    const data = await res.json();
-    setOutput(JSON.stringify(data, null, 2));
-    if (data.whatsappMarkdown) setWhatsapp(data.whatsappMarkdown);
+    try {
+      const res = await staffFetch(
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tournamentId: TOURNAMENT_ID, ...body }),
+        },
+        { getHeaders: auth.getAuthHeaders },
+      );
+      const data = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as {
+        whatsappMarkdown?: string;
+      };
+      setOutput(JSON.stringify(data, null, 2));
+      if (data.whatsappMarkdown) setWhatsapp(data.whatsappMarkdown);
+    } catch (err) {
+      setOutput(JSON.stringify({ error: err instanceof Error ? err.message : "Network error." }, null, 2));
+    }
   };
 
   const copyWhatsapp = async () => {

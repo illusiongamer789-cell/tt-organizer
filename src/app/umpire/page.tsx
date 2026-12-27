@@ -5,6 +5,7 @@ import { AppNav } from "@/components/AppNav";
 import { StaffAuthGate, type ActiveStaffAuth } from "@/components/StaffAuthGate";
 import { getOfflineDb } from "@/lib/offline/db";
 import { enqueueOfflineMutation, flushOfflineQueue } from "@/lib/offline/sync-engine";
+import { staffFetch } from "@/lib/supabase-client";
 import type { StoredMatch } from "@/lib/tournament-store";
 import type { TeamTieState } from "@/engine";
 import { Lock, RefreshCw, WifiOff } from "lucide-react";
@@ -15,6 +16,8 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   const [online, setOnline] = useState(true);
   const [pendingQueue, setPendingQueue] = useState(0);
   const [matches, setMatches] = useState<StoredMatch[]>([]);
+  const [loadingMatches, setLoadingMatches] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [ties, setTies] = useState<TeamTieState[]>([]);
   const [selectedMatchId, setSelectedMatchId] = useState<string>("");
   const [games, setGames] = useState<Array<{ p1: string; p2: string }>>([
@@ -26,22 +29,49 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   const [subReason, setSubReason] = useState("");
   const [notice, setNotice] = useState("");
 
-  const loadData = async () => {
+  const loadData = async (): Promise<boolean> => {
+    setLoadingMatches(true);
+    let ok = false;
     try {
-      const res = await fetch(`/api/v1/tournaments/${TOURNAMENT_ID}/matches`);
+      const res = await staffFetch(
+        `/api/v1/tournaments/${TOURNAMENT_ID}/matches`,
+        { method: "GET", cache: "no-store" },
+        { getHeaders: auth.getAuthHeaders },
+      );
       if (res.ok) {
         const data = (await res.json()) as {
-          matches: StoredMatch[];
-          teamTies: TeamTieState[];
+          matches?: StoredMatch[];
+          teamTies?: TeamTieState[];
         };
-        setMatches(data.matches);
-        setTies(data.teamTies);
-        if (!selectedMatchId && data.matches.length > 0) {
-          setSelectedMatchId(data.matches[0]!.id);
-        }
+        const nextMatches = Array.isArray(data.matches) ? data.matches : [];
+        const nextTies = Array.isArray(data.teamTies) ? data.teamTies : [];
+        setMatches(nextMatches);
+        setTies(nextTies);
+        setLoadError("");
+        setSelectedMatchId((prev) =>
+          prev && nextMatches.some((m) => m.id === prev)
+            ? prev
+            : (nextMatches[0]?.id ?? ""),
+        );
+        ok = true;
+      } else {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        const msg =
+          res.status === 401
+            ? `Failed to load matches (HTTP 401): ${errBody.error ?? "Session expired — please sign out and sign back in."}`
+            : `Failed to load matches (HTTP ${res.status}): ${errBody.error ?? "Server error."}`;
+        setLoadError(msg);
       }
-    } catch {
-      // Offline mode
+    } catch (err) {
+      setLoadError(
+        typeof navigator !== "undefined" && !navigator.onLine
+          ? "Offline — showing cached/queued state."
+          : err instanceof Error
+            ? `Failed to load matches: ${err.message}`
+            : "Network error loading matches.",
+      );
+    } finally {
+      setLoadingMatches(false);
     }
     try {
       const db = getOfflineDb();
@@ -50,20 +80,23 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       // IndexedDB unavailable or blocked
       setPendingQueue(0);
     }
+    return ok;
   };
 
   useEffect(() => {
     setOnline(navigator.onLine);
-    loadData();
+    void loadData();
     const onOnline = async () => {
       setOnline(true);
       try {
-        const r = await flushOfflineQueue({ headers: auth.headers });
-        setNotice(`Back online — synced ${r.synced}, conflicts ${r.conflicts}.`);
+        const r = await flushOfflineQueue({ getHeaders: auth.getAuthHeaders });
+        setNotice(
+          `Back online — synced ${r.synced}, conflicts ${r.conflicts}, failed ${r.failed}.`,
+        );
       } catch {
         setNotice("Back online — sync failed. Please tap Sync to retry.");
       }
-      loadData();
+      await loadData();
     };
     const onOffline = () => setOnline(false);
     window.addEventListener("online", onOnline);
@@ -94,13 +127,13 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       });
 
       if (online) {
-        const res = await flushOfflineQueue({ headers: auth.headers });
+        const res = await flushOfflineQueue({ getHeaders: auth.getAuthHeaders });
         setNotice(
           res.conflicts > 0
             ? "Conflict detected! Escalated to Chief Referee queue."
             : res.synced > 0
               ? `Saved score "${rawScore}" for ${selectedMatch.id}.`
-              : `Queued (${mut.clientMutationId}) — check score format or auth.`,
+              : `Queued (${mut.clientMutationId}) — check score format or auth (${res.failed} failed).`,
         );
       } else {
         setNotice(`Offline: queued score "${rawScore}" locally in IndexedDB.`);
@@ -108,30 +141,34 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
     } catch (err) {
       setNotice(err instanceof Error ? `Score error: ${err.message}` : "Failed to save score.");
     }
-    loadData();
+    await loadData();
   };
 
   const scoreRubber = async (tieId: string, rubberCode: string) => {
     const rawScore = rubberScores[`${tieId}::${rubberCode}`] ?? "3-0";
     try {
-      const res = await fetch(`/api/v1/rubbers/${tieId}::${rubberCode}/score`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...auth.headers },
-        body: JSON.stringify({ tournamentId: TOURNAMENT_ID, tieId, rubberCode, rawScore }),
-      });
+      const res = await staffFetch(
+        `/api/v1/rubbers/${tieId}::${rubberCode}/score`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tournamentId: TOURNAMENT_ID, tieId, rubberCode, rawScore }),
+        },
+        { getHeaders: auth.getAuthHeaders },
+      );
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
         result?: { rubbersWonA: number; rubbersWonX: number; deadRubbers: string[] };
       };
       if (!res.ok || !data.result) {
-        setNotice(`Rubber error: ${data.error ?? `HTTP ${res.status}`}`);
+        setNotice(`Rubber error (HTTP ${res.status}): ${data.error ?? "Request failed."}`);
       } else {
         setNotice(
           `Scored ${rubberCode} (${rawScore}) → Tie ${data.result.rubbersWonA}-${data.result.rubbersWonX}${
             data.result.deadRubbers.length ? ` · Dead: ${data.result.deadRubbers.join(", ")}` : ""
           }`,
         );
-        loadData();
+        await loadData();
       }
     } catch (err) {
       setNotice(err instanceof Error ? `Rubber error: ${err.message}` : "Network error scoring rubber.");
@@ -140,17 +177,21 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
 
   const lockTieLineup = async (tieId: string) => {
     try {
-      const res = await fetch(`/api/v1/matches/${tieId}/lineup`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...auth.headers },
-        body: JSON.stringify({ tournamentId: TOURNAMENT_ID, action: "LOCK" }),
-      });
+      const res = await staffFetch(
+        `/api/v1/matches/${tieId}/lineup`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tournamentId: TOURNAMENT_ID, action: "LOCK" }),
+        },
+        { getHeaders: auth.getAuthHeaders },
+      );
       if (res.ok) {
         setNotice(`Lineups LOCKED for tie ${tieId}.`);
-        loadData();
+        await loadData();
       } else {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setNotice(err.error ?? "Failed to lock lineups.");
+        setNotice(`Lineup error (HTTP ${res.status}): ${err.error ?? "Failed to lock lineups."}`);
       }
     } catch (err) {
       setNotice(err instanceof Error ? `Lineup error: ${err.message}` : "Network error locking lineups.");
@@ -179,12 +220,17 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
             type="button"
             onClick={async () => {
               try {
-                const r = await flushOfflineQueue({ headers: auth.headers });
-                setNotice(`Synced ${r.synced}, conflicts ${r.conflicts}.`);
+                const r = await flushOfflineQueue({ getHeaders: auth.getAuthHeaders });
+                const reloaded = await loadData();
+                setNotice(
+                  `Synced ${r.synced}, conflicts ${r.conflicts}, failed ${r.failed}.${
+                    reloaded ? "" : " Match refresh failed — see warning below."
+                  }`,
+                );
               } catch (err) {
                 setNotice(err instanceof Error ? `Sync failed: ${err.message}` : "Sync failed.");
+                await loadData();
               }
-              loadData();
             }}
             className="flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 hover:bg-slate-50"
           >
@@ -199,14 +245,34 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         </div>
       )}
 
+      {loadError && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+          {loadError}
+        </div>
+      )}
+
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-[#0f2447]">Individual Match Score Entry</h2>
+          <h2 className="text-sm font-bold text-[#0f2447]">
+            Individual Match Score Entry
+            <span className="ml-2 text-xs font-normal text-slate-500">
+              {loadingMatches ? "(loading...)" : `(${matches.length} matches)`}
+            </span>
+          </h2>
           <select
             value={selectedMatchId}
             onChange={(e) => setSelectedMatchId(e.target.value)}
-            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+            disabled={loadingMatches || matches.length === 0}
+            className="max-w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs disabled:opacity-60"
           >
+            {loadingMatches && matches.length === 0 && (
+              <option value="">Loading matches...</option>
+            )}
+            {!loadingMatches && matches.length === 0 && (
+              <option value="">
+                {loadError ? "Failed to load matches — tap Sync to retry" : "No matches found"}
+              </option>
+            )}
             {matches.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.id} · Table {m.tableNo ?? "-"} · {m.p1Name} vs {m.p2Name} ({m.status})

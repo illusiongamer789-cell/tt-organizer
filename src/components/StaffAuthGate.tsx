@@ -6,10 +6,12 @@ import type { UserRole } from "@/lib/auth";
 import {
   buildStaffAuthHeaders,
   extractRoleFromSupabaseUser,
+  getFreshStaffAuthHeaders,
   getSupabaseBrowserClient,
   getSupabaseConfigError,
   isLocalDevHeaderModeEnabled,
   isSupabaseClientConfigured,
+  syncAccessTokenCookie,
 } from "@/lib/supabase-client";
 
 export interface ActiveStaffAuth {
@@ -19,6 +21,7 @@ export interface ActiveStaffAuth {
   userId: string;
   isDevBypass: boolean;
   headers: Record<string, string>;
+  getAuthHeaders: (opts?: { forceRefresh?: boolean }) => Promise<Record<string, string>>;
 }
 
 interface StaffAuthGateProps {
@@ -54,12 +57,20 @@ export function StaffAuthGate({
       return;
     }
 
-    const applySession = (session: { access_token: string; user: { id: string; email?: string; app_metadata?: Record<string, unknown> } } | null) => {
+    const applySession = (
+      session: {
+        access_token: string;
+        expires_at?: number;
+        user: { id: string; email?: string; app_metadata?: Record<string, unknown> };
+      } | null,
+    ) => {
       if (!session) {
+        syncAccessTokenCookie(null);
         setAuth(null);
         setChecking(false);
         return;
       }
+      syncAccessTokenCookie(session.access_token, session.expires_at);
       const role = extractRoleFromSupabaseUser(session.user);
       setAuth({
         accessToken: session.access_token,
@@ -68,15 +79,33 @@ export function StaffAuthGate({
         userId: session.user.id,
         isDevBypass: false,
         headers: buildStaffAuthHeaders({ accessToken: session.access_token }),
+        getAuthHeaders: (opts) =>
+          getFreshStaffAuthHeaders({
+            forceRefresh: opts?.forceRefresh,
+          }),
       });
       setChecking(false);
     };
 
     supabase.auth
       .getSession()
-      .then(({ data }) => applySession(data.session))
+      .then(async ({ data }) => {
+        let session = data.session;
+        if (session) {
+          const expiresAtMs = session.expires_at ? session.expires_at * 1000 : 0;
+          if (!expiresAtMs || expiresAtMs - Date.now() < 60_000) {
+            const { data: refreshed, error: refreshErr } =
+              await supabase.auth.refreshSession();
+            if (!refreshErr && refreshed.session) {
+              session = refreshed.session;
+            }
+          }
+        }
+        applySession(session);
+      })
       .catch((err) => {
         setError(err instanceof Error ? err.message : "Failed to check Supabase session.");
+        syncAccessTokenCookie(null);
         setAuth(null);
         setChecking(false);
       });
@@ -127,21 +156,24 @@ export function StaffAuthGate({
         // Clear local state even if remote sign-out fails
       }
     }
+    syncAccessTokenCookie(null);
     setAuth(null);
   };
 
   const activateLocalDevSession = () => {
     if (!allowDev) return;
+    const devHeaders = buildStaffAuthHeaders({
+      devRole: defaultDevRole,
+      devUserId: `dev-${defaultDevRole.toLowerCase()}`,
+    });
     setAuth({
       accessToken: null,
       role: defaultDevRole,
       email: `${defaultDevRole.toLowerCase()}@local.dev`,
       userId: `dev-${defaultDevRole.toLowerCase()}`,
       isDevBypass: true,
-      headers: buildStaffAuthHeaders({
-        devRole: defaultDevRole,
-        devUserId: `dev-${defaultDevRole.toLowerCase()}`,
-      }),
+      headers: devHeaders,
+      getAuthHeaders: async () => devHeaders,
     });
   };
 

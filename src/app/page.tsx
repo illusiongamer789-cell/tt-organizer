@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import { AppNav } from "@/components/AppNav";
 import { ConflictDiffModal } from "@/components/ConflictDiffModal";
 import { getOfflineDb, type OfflineMutation } from "@/lib/offline/db";
@@ -9,7 +10,14 @@ import {
   resolveConflictMutation,
 } from "@/lib/offline/sync-engine";
 import type { UserRole } from "@/lib/auth";
-import { buildStaffAuthHeaders, isLocalDevHeaderModeEnabled } from "@/lib/supabase-client";
+import {
+  extractRoleFromSupabaseUser,
+  getFreshStaffAuthHeaders,
+  getSupabaseBrowserClient,
+  isLocalDevHeaderModeEnabled,
+  staffFetch,
+  syncAccessTokenCookie,
+} from "@/lib/supabase-client";
 import type { DashboardKPIs } from "@/lib/tournament-store";
 
 const TOURNAMENT_ID = "bdttc-2026";
@@ -17,6 +25,10 @@ const TOURNAMENT_ID = "bdttc-2026";
 export default function TournamentDeskPage() {
   const [kpis, setKpis] = useState<DashboardKPIs | null>(null);
   const [role, setRole] = useState<UserRole>("DIRECTOR");
+  const [signedInUser, setSignedInUser] = useState<{
+    email: string;
+    role: UserRole;
+  } | null>(null);
   const [online, setOnline] = useState<boolean>(true);
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [conflicts, setConflicts] = useState<OfflineMutation[]>([]);
@@ -28,8 +40,12 @@ export default function TournamentDeskPage() {
   const [statusMsg, setStatusMsg] = useState<string>("");
   const allowDevRoleSelect = isLocalDevHeaderModeEnabled();
 
-  const authHeaders = (): Record<string, string> =>
-    buildStaffAuthHeaders({ devRole: role, devUserId: `desk-${role.toLowerCase()}` });
+  const getAuthHeaders = (opts?: { forceRefresh?: boolean }): Promise<Record<string, string>> =>
+    getFreshStaffAuthHeaders({
+      devRole: role,
+      devUserId: `desk-${role.toLowerCase()}`,
+      forceRefresh: opts?.forceRefresh,
+    });
 
   const refreshKpis = async () => {
     try {
@@ -41,12 +57,47 @@ export default function TournamentDeskPage() {
   };
 
   const refreshQueueState = async () => {
-    const db = getOfflineDb();
-    const pending = await db.mutations.where("status").equals("PENDING").count();
-    const conflicted = await db.mutations.where("status").equals("CONFLICT").toArray();
-    setPendingCount(pending);
-    setConflicts(conflicted);
+    try {
+      const db = getOfflineDb();
+      const pending = await db.mutations.where("status").equals("PENDING").count();
+      const conflicted = await db.mutations.where("status").equals("CONFLICT").toArray();
+      setPendingCount(pending);
+      setConflicts(conflicted);
+    } catch {
+      // IndexedDB unavailable or blocked
+    }
   };
+
+  useEffect(() => {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
+    const apply = (
+      session: {
+        access_token: string;
+        expires_at?: number;
+        user: { email?: string; app_metadata?: Record<string, unknown> };
+      } | null,
+    ) => {
+      if (!session) {
+        syncAccessTokenCookie(null);
+        setSignedInUser(null);
+        return;
+      }
+      syncAccessTokenCookie(session.access_token, session.expires_at);
+      setSignedInUser({
+        email: session.user.email ?? "",
+        role: extractRoleFromSupabaseUser(session.user),
+      });
+    };
+    supabase.auth
+      .getSession()
+      .then(({ data }) => apply(data.session))
+      .catch(() => setSignedInUser(null));
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      apply(session);
+    });
+    return () => listener.subscription.unsubscribe();
+  }, []);
 
   useEffect(() => {
     setOnline(navigator.onLine);
@@ -59,8 +110,12 @@ export default function TournamentDeskPage() {
 
     const onOnline = async () => {
       setOnline(true);
-      const res = await flushOfflineQueue({ headers: authHeaders() });
-      setStatusMsg(`Reconnected — synced ${res.synced}, conflicts ${res.conflicts}.`);
+      try {
+        const res = await flushOfflineQueue({ getHeaders: getAuthHeaders });
+        setStatusMsg(`Reconnected — synced ${res.synced}, conflicts ${res.conflicts}, failed ${res.failed}.`);
+      } catch {
+        setStatusMsg("Reconnected — sync failed. Please retry.");
+      }
       await refreshQueueState();
       await refreshKpis();
     };
@@ -79,46 +134,90 @@ export default function TournamentDeskPage() {
     mode?: "DIRECT_KO" | "GROUPS_TO_KO" | "TEAM";
     playAllRubbersInGroups?: boolean;
   }) => {
-    const res = await fetch(`/api/v1/tournaments/${TOURNAMENT_ID}/dashboard`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      setKpis((await res.json()) as DashboardKPIs);
-      setStatusMsg("Tournament settings updated.");
-    } else {
-      const err = (await res.json().catch(() => ({}))) as { error?: string };
-      setStatusMsg(err.error ?? "Failed to update settings.");
+    try {
+      const res = await staffFetch(
+        `/api/v1/tournaments/${TOURNAMENT_ID}/dashboard`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        },
+        { getHeaders: getAuthHeaders },
+      );
+      if (res.ok) {
+        setKpis((await res.json()) as DashboardKPIs);
+        setStatusMsg("Tournament settings updated.");
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setStatusMsg(err.error ?? `Failed to update settings (HTTP ${res.status}).`);
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Network error updating settings.");
     }
   };
 
   const handlePreviewUpload = async (file: File | null) => {
     if (!file) return;
-    const form = new FormData();
-    form.append("kind", importKind);
-    form.append("file", file);
-    const res = await fetch(`/api/v1/tournaments/${TOURNAMENT_ID}/imports/preview`, {
-      method: "POST",
-      headers: authHeaders(),
-      body: form,
-    });
-    const data = await res.json();
-    setImportOutput(JSON.stringify(data, null, 2));
-    setStatusMsg(res.ok ? `Dry-run preview ready for ${file.name}.` : `Preview error: ${data.error}`);
+    try {
+      const form = new FormData();
+      form.append("kind", importKind);
+      form.append("file", file);
+      const res = await staffFetch(
+        `/api/v1/tournaments/${TOURNAMENT_ID}/imports/preview`,
+        { method: "POST", body: form },
+        { getHeaders: getAuthHeaders },
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setImportOutput(JSON.stringify(data, null, 2));
+      setStatusMsg(
+        res.ok
+          ? `Dry-run preview ready for ${file.name}.`
+          : `Preview error (HTTP ${res.status}): ${data.error ?? "Request failed."}`,
+      );
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? `Preview error: ${err.message}` : "Preview upload failed.");
+    }
+  };
+
+  const handleProtectedDownload = async (url: string, filename: string) => {
+    try {
+      const res = await staffFetch(url, { method: "GET" }, { getHeaders: getAuthHeaders });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setStatusMsg(`Download error (HTTP ${res.status}): ${err.error ?? "Unauthorized or failed."}`);
+        return;
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objectUrl);
+      setStatusMsg(`Downloaded ${filename}.`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? `Download error: ${err.message}` : "Download failed.");
+    }
   };
 
   const handleGeneratePress = async () => {
-    const res = await fetch(
-      `/api/v1/tournaments/${TOURNAMENT_ID}/press-results/generate`,
-      { method: "POST", headers: authHeaders() },
-    );
-    const data = (await res.json()) as { whatsappMarkdown?: string; error?: string };
-    if (res.ok && data.whatsappMarkdown) {
-      setWhatsappText(data.whatsappMarkdown);
-      setStatusMsg("PressResult generated.");
-    } else {
-      setStatusMsg(data.error ?? "Failed to generate PressResult.");
+    try {
+      const res = await staffFetch(
+        `/api/v1/tournaments/${TOURNAMENT_ID}/press-results/generate`,
+        { method: "POST" },
+        { getHeaders: getAuthHeaders },
+      );
+      const data = (await res.json().catch(() => ({}))) as { whatsappMarkdown?: string; error?: string };
+      if (res.ok && data.whatsappMarkdown) {
+        setWhatsappText(data.whatsappMarkdown);
+        setStatusMsg("PressResult generated.");
+      } else {
+        setStatusMsg(data.error ?? `Failed to generate PressResult (HTTP ${res.status}).`);
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Failed to generate PressResult.");
     }
   };
 
@@ -130,10 +229,14 @@ export default function TournamentDeskPage() {
   };
 
   const handleSyncNow = async () => {
-    const res = await flushOfflineQueue({ headers: authHeaders() });
-    setStatusMsg(
-      `Queue flushed: ${res.synced} synced, ${res.conflicts} conflicts, ${res.failed} failed.`,
-    );
+    try {
+      const res = await flushOfflineQueue({ getHeaders: getAuthHeaders });
+      setStatusMsg(
+        `Queue flushed: ${res.synced} synced, ${res.conflicts} conflicts, ${res.failed} failed.`,
+      );
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? `Sync failed: ${err.message}` : "Sync failed.");
+    }
     await refreshQueueState();
     await refreshKpis();
   };
@@ -145,7 +248,7 @@ export default function TournamentDeskPage() {
   ) => {
     const res = await resolveConflictMutation(mutationId, decision, {
       reason,
-      headers: authHeaders(),
+      getHeaders: getAuthHeaders,
     });
     if (!res.ok) throw new Error(res.error);
     await refreshQueueState();
@@ -166,6 +269,20 @@ export default function TournamentDeskPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          {signedInUser ? (
+            <span className="rounded-full bg-blue-100 px-2.5 py-1 font-medium text-blue-900">
+              {signedInUser.role} · {signedInUser.email}
+            </span>
+          ) : (
+            !allowDevRoleSelect && (
+              <Link
+                href="/umpire"
+                className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100"
+              >
+                Staff Sign In Required
+              </Link>
+            )
+          )}
           <span
             className={`rounded-full px-2.5 py-1 font-medium ${
               online ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
@@ -300,24 +417,36 @@ export default function TournamentDeskPage() {
               Exports &amp; Offline Backup
             </h2>
             <div className="mt-3 flex flex-wrap gap-2 text-xs">
-              <a
-                href={`/api/v1/tournaments/${TOURNAMENT_ID}/exports/scoresheets-pdf`}
+              <button
+                type="button"
+                onClick={() =>
+                  handleProtectedDownload(
+                    `/api/v1/tournaments/${TOURNAMENT_ID}/exports/scoresheets-pdf`,
+                    `${TOURNAMENT_ID}-scoresheets-2perA4.pdf`,
+                  )
+                }
                 className="rounded bg-blue-900 px-3 py-1.5 font-medium text-white hover:bg-blue-800"
               >
                 Score Sheets PDF (2/A4)
-              </a>
+              </button>
               <a
                 href={`/api/v1/tournaments/${TOURNAMENT_ID}/exports/press-pdf`}
                 className="rounded border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-50"
               >
                 PressResult PDF
               </a>
-              <a
-                href={`/api/v1/tournaments/${TOURNAMENT_ID}/exports/archive`}
+              <button
+                type="button"
+                onClick={() =>
+                  handleProtectedDownload(
+                    `/api/v1/tournaments/${TOURNAMENT_ID}/exports/archive`,
+                    `${TOURNAMENT_ID}-archive.zip`,
+                  )
+                }
                 className="rounded bg-emerald-700 px-3 py-1.5 font-medium text-white hover:bg-emerald-800"
               >
                 1-Click Archive ZIP (JSON+XLSX+PDF)
-              </a>
+              </button>
             </div>
           </div>
 
