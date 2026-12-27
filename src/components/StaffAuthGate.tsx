@@ -1,17 +1,15 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { ShieldCheck, LogOut, Mail, Lock } from "lucide-react";
 import type { UserRole } from "@/lib/auth";
+import { useTournament } from "@/components/TournamentContext";
 import {
   buildStaffAuthHeaders,
-  extractRoleFromSupabaseUser,
-  getFreshStaffAuthHeaders,
   getSupabaseBrowserClient,
   getSupabaseConfigError,
   isLocalDevHeaderModeEnabled,
   isSupabaseClientConfigured,
-  syncAccessTokenCookie,
 } from "@/lib/supabase-client";
 
 export interface ActiveStaffAuth {
@@ -37,12 +35,12 @@ export function StaffAuthGate({
   defaultDevRole,
   children,
 }: StaffAuthGateProps) {
+  const { authUser, authLoading, getAuthHeaders, signOut } = useTournament();
   const configured = isSupabaseClientConfigured();
   const configError = getSupabaseConfigError();
   const allowDev = isLocalDevHeaderModeEnabled();
 
-  const [checking, setChecking] = useState(configured);
-  const [auth, setAuth] = useState<ActiveStaffAuth | null>(null);
+  const [devAuth, setDevAuth] = useState<ActiveStaffAuth | null>(null);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [mode, setMode] = useState<"PASSWORD" | "MAGIC_LINK">("PASSWORD");
@@ -50,70 +48,22 @@ export function StaffAuthGate({
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    const supabase = getSupabaseBrowserClient();
-    if (!supabase) {
-      setChecking(false);
-      return;
-    }
-
-    const applySession = (
-      session: {
-        access_token: string;
-        expires_at?: number;
-        user: { id: string; email?: string; app_metadata?: Record<string, unknown> };
-      } | null,
-    ) => {
-      if (!session) {
-        syncAccessTokenCookie(null);
-        setAuth(null);
-        setChecking(false);
-        return;
-      }
-      syncAccessTokenCookie(session.access_token, session.expires_at);
-      const role = extractRoleFromSupabaseUser(session.user);
-      setAuth({
-        accessToken: session.access_token,
-        role,
-        email: session.user.email ?? "",
-        userId: session.user.id,
+  const auth = useMemo<ActiveStaffAuth | null>(() => {
+    if (authUser) {
+      return {
+        accessToken: authUser.accessToken,
+        role: authUser.role,
+        email: authUser.email,
+        userId: authUser.userId,
         isDevBypass: false,
-        headers: buildStaffAuthHeaders({ accessToken: session.access_token }),
-        getAuthHeaders: (opts) =>
-          getFreshStaffAuthHeaders({
-            forceRefresh: opts?.forceRefresh,
-          }),
-      });
-      setChecking(false);
-    };
+        headers: buildStaffAuthHeaders({ accessToken: authUser.accessToken }),
+        getAuthHeaders,
+      };
+    }
+    return devAuth;
+  }, [authUser, devAuth, getAuthHeaders]);
 
-    supabase.auth
-      .getSession()
-      .then(async ({ data }) => {
-        let session = data.session;
-        if (session) {
-          const expiresAtMs = session.expires_at ? session.expires_at * 1000 : 0;
-          if (!expiresAtMs || expiresAtMs - Date.now() < 60_000) {
-            const { data: refreshed, error: refreshErr } =
-              await supabase.auth.refreshSession();
-            if (!refreshErr && refreshed.session) {
-              session = refreshed.session;
-            }
-          }
-        }
-        applySession(session);
-      })
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : "Failed to check Supabase session.");
-        syncAccessTokenCookie(null);
-        setAuth(null);
-        setChecking(false);
-      });
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
-      applySession(session);
-    });
-    return () => listener.subscription.unsubscribe();
-  }, []);
+  const checking = configured && authLoading && !auth;
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,16 +98,8 @@ export function StaffAuthGate({
   };
 
   const handleSignOut = async () => {
-    const supabase = getSupabaseBrowserClient();
-    if (supabase) {
-      try {
-        await supabase.auth.signOut();
-      } catch {
-        // Clear local state even if remote sign-out fails
-      }
-    }
-    syncAccessTokenCookie(null);
-    setAuth(null);
+    await signOut();
+    setDevAuth(null);
   };
 
   const activateLocalDevSession = () => {
@@ -166,7 +108,7 @@ export function StaffAuthGate({
       devRole: defaultDevRole,
       devUserId: `dev-${defaultDevRole.toLowerCase()}`,
     });
-    setAuth({
+    setDevAuth({
       accessToken: null,
       role: defaultDevRole,
       email: `${defaultDevRole.toLowerCase()}@local.dev`,
@@ -180,7 +122,7 @@ export function StaffAuthGate({
   if (checking) {
     return (
       <div className="mx-auto max-w-md p-8 text-center text-sm text-slate-600">
-        Verifying Supabase staff session...
+        Checking session...
       </div>
     );
   }

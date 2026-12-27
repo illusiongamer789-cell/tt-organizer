@@ -1740,12 +1740,22 @@ export async function updateTournamentSettingsAsync(
   return getDashboardKPIs(tournamentId);
 }
 
-export async function listMatchesAndTiesAsync(tournamentId: string) {
+export async function listMatchesAndTiesAsync(
+  tournamentId: string,
+  opts?: { limit?: number; status?: string; stage?: string; categoryId?: string },
+) {
   const db = getDbIfConfigured();
   if (db) {
-    return selectMatchesAndTiesFromDb(db, tournamentId);
+    return selectMatchesAndTiesFromDb(db, tournamentId, opts);
   }
-  return listMatchesAndTies(tournamentId);
+  const res = listMatchesAndTies(tournamentId);
+  if (!opts) return res;
+  let filtered = res.matches;
+  if (opts.status) filtered = filtered.filter((m) => m.status === opts.status);
+  if (opts.stage) filtered = filtered.filter((m) => m.stage === opts.stage);
+  if (opts.categoryId) filtered = filtered.filter((m) => m.categoryId === opts.categoryId);
+  if (opts.limit && opts.limit > 0) filtered = filtered.slice(0, Math.floor(opts.limit));
+  return { ...res, matches: filtered };
 }
 
 export async function recordMatchScoreAsync(

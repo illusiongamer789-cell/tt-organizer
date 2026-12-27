@@ -78,9 +78,26 @@ export function TournamentProvider({ children }: { children: React.ReactNode }) 
 
   const refreshTournaments = useCallback(
     async (preferredSlug?: string) => {
-      setLoading(true);
       try {
-        const res = await fetch("/api/v1/tournaments", { cache: "no-store" });
+        const cached = localStorage.getItem("tt-tournaments-cache");
+        if (cached) {
+          const parsed = JSON.parse(cached) as TournamentListItem[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setTournaments((prev) => (prev.length > 0 ? prev : parsed));
+            setLoading(false);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        const res = await fetch("/api/v1/tournaments", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { error?: string };
           setError(body.error ?? `Failed to load tournaments (HTTP ${res.status}).`);
@@ -90,11 +107,21 @@ export function TournamentProvider({ children }: { children: React.ReactNode }) 
         const list = Array.isArray(data.tournaments) ? data.tournaments : [];
         setTournaments(list);
         setError("");
+        try {
+          localStorage.setItem("tt-tournaments-cache", JSON.stringify(list));
+        } catch {
+          // Ignore quota errors
+        }
         const nextSlug = pickDefaultSlug(list, preferredSlug);
         setSelectedSlug(nextSlug);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Unable to load tournaments.");
+        if ((err as { name?: string })?.name === "AbortError") {
+          setError("Timed out loading tournaments.");
+        } else {
+          setError(err instanceof Error ? err.message : "Unable to load tournaments.");
+        }
       } finally {
+        clearTimeout(timer);
         setLoading(false);
       }
     },
@@ -113,13 +140,21 @@ export function TournamentProvider({ children }: { children: React.ReactNode }) 
     }
   }, [urlSlug, selectedSlug]);
 
-  // Shared Supabase session listener across all pages
+  // Shared Supabase session listener across all pages (single source of truth)
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
       setAuthLoading(false);
       return;
     }
+
+    let settled = false;
+    const safetyTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setAuthLoading(false);
+      }
+    }, 6_000);
 
     const applySession = (
       session: {
@@ -128,6 +163,8 @@ export function TournamentProvider({ children }: { children: React.ReactNode }) 
         user: { id: string; email?: string; app_metadata?: Record<string, unknown> };
       } | null,
     ) => {
+      settled = true;
+      clearTimeout(safetyTimer);
       if (!session) {
         syncAccessTokenCookie(null);
         setAuthUser(null);
@@ -162,14 +199,16 @@ export function TournamentProvider({ children }: { children: React.ReactNode }) 
       })
       .catch(() => {
         syncAccessTokenCookie(null);
-        setAuthUser(null);
-        setAuthLoading(false);
+        applySession(null);
       });
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
       applySession(session);
     });
-    return () => listener.subscription.unsubscribe();
+    return () => {
+      clearTimeout(safetyTimer);
+      listener.subscription.unsubscribe();
+    };
   }, []);
 
   const selectTournament = useCallback(

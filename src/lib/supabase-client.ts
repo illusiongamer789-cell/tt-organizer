@@ -192,10 +192,29 @@ export function syncAccessTokenCookie(
   document.cookie = `${ACCESS_TOKEN_COOKIE}=${encodeURIComponent(accessToken)}; Path=/; Max-Age=${maxAge}; SameSite=Lax${secure}`;
 }
 
+let inFlightTokenPromise: Promise<string | null> | null = null;
+let inFlightTokenForce = false;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Auth check timed out")), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Returns a valid Supabase access token from the active browser session,
- * refreshing automatically if it is missing expires_at, expiring within 60s,
- * or forceRefresh is requested. Syncs the sb-access-token cookie as a side effect.
+ * deduplicating concurrent calls, refreshing if expiring within 60s, and
+ * bounding waits so Navigator Locks / stalled auth calls never hang UI fetches.
  */
 export async function getFreshStaffAccessToken(options?: {
   forceRefresh?: boolean;
@@ -203,37 +222,51 @@ export async function getFreshStaffAccessToken(options?: {
   const supabase = getSupabaseBrowserClient();
   if (!supabase) return null;
 
-  try {
-    const { data, error } = await supabase.auth.getSession();
-    if (error) return null;
-    let session = data.session;
-    if (!session) {
-      syncAccessTokenCookie(null);
-      return null;
-    }
+  const force = options?.forceRefresh === true;
+  if (inFlightTokenPromise && (!force || inFlightTokenForce)) {
+    return inFlightTokenPromise;
+  }
 
-    const expiresAtMs = session.expires_at ? session.expires_at * 1000 : 0;
-    const needsRefresh =
-      options?.forceRefresh === true ||
-      !expiresAtMs ||
-      expiresAtMs - Date.now() < TOKEN_REFRESH_SKEW_MS;
-
-    if (needsRefresh) {
-      const { data: refreshed, error: refreshErr } =
-        await supabase.auth.refreshSession();
-      if (!refreshErr && refreshed.session) {
-        session = refreshed.session;
-      } else if (options?.forceRefresh) {
+  inFlightTokenForce = force;
+  const task = (async (): Promise<string | null> => {
+    try {
+      const { data, error } = await withTimeout(supabase.auth.getSession(), 6000);
+      if (error) return null;
+      let session = data.session;
+      if (!session) {
         syncAccessTokenCookie(null);
         return null;
       }
-    }
 
-    syncAccessTokenCookie(session.access_token, session.expires_at);
-    return session.access_token;
-  } catch {
-    return null;
-  }
+      const expiresAtMs = session.expires_at ? session.expires_at * 1000 : 0;
+      const needsRefresh =
+        force || !expiresAtMs || expiresAtMs - Date.now() < TOKEN_REFRESH_SKEW_MS;
+
+      if (needsRefresh) {
+        const { data: refreshed, error: refreshErr } = await withTimeout(
+          supabase.auth.refreshSession(),
+          6000,
+        );
+        if (!refreshErr && refreshed.session) {
+          session = refreshed.session;
+        } else if (force) {
+          syncAccessTokenCookie(null);
+          return null;
+        }
+      }
+
+      syncAccessTokenCookie(session.access_token, session.expires_at);
+      return session.access_token;
+    } catch {
+      return null;
+    } finally {
+      inFlightTokenPromise = null;
+      inFlightTokenForce = false;
+    }
+  })();
+
+  inFlightTokenPromise = task;
+  return task;
 }
 
 /**
@@ -266,6 +299,24 @@ function mergeRequestHeaders(
   return merged;
 }
 
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs?: number,
+): Promise<Response> {
+  if (!timeoutMs || timeoutMs <= 0 || init.signal) {
+    return fetchFn(input, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Browser fetch wrapper that attaches a fresh Supabase Bearer JWT and retries
  * once after forcing a token refresh if the API responds with 401.
@@ -278,10 +329,13 @@ export async function staffFetch(
     devRole?: UserRole;
     devUserId?: string;
     fetchImpl?: typeof fetch;
+    timeoutMs?: number;
     getHeaders?: (opts?: { forceRefresh?: boolean }) => Promise<Record<string, string>>;
   } = {},
 ): Promise<Response> {
   const fetchFn = options.fetchImpl ?? fetch;
+  const method = (init.method ?? "GET").toUpperCase();
+  const effectiveTimeout = options.timeoutMs ?? (method === "GET" ? 15_000 : undefined);
   const resolveHeaders =
     options.getHeaders ??
     ((opts?: { forceRefresh?: boolean }) =>
@@ -293,7 +347,12 @@ export async function staffFetch(
 
   const initialAuth = await resolveHeaders({ forceRefresh: false });
   const initialHeaders = mergeRequestHeaders(init.headers, initialAuth);
-  const res = await fetchFn(input, { ...init, headers: initialHeaders });
+  const res = await fetchWithTimeout(
+    fetchFn,
+    input,
+    { ...init, headers: initialHeaders },
+    effectiveTimeout,
+  );
 
   if (res.status !== 401) {
     return res;
@@ -307,5 +366,10 @@ export async function staffFetch(
   }
 
   const retryHeaders = mergeRequestHeaders(init.headers, refreshedAuth);
-  return fetchFn(input, { ...init, headers: retryHeaders });
+  return fetchWithTimeout(
+    fetchFn,
+    input,
+    { ...init, headers: retryHeaders },
+    effectiveTimeout,
+  );
 }

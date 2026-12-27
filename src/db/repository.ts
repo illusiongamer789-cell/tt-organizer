@@ -46,11 +46,14 @@ export function isPostgresConfigured(): boolean {
   return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
 }
 
-let cachedDb: Database | null = null;
+const globalForDb = globalThis as unknown as { __ttCachedDb?: Database | null };
+
 export function getDbIfConfigured(): Database | null {
   if (!isPostgresConfigured()) return null;
-  if (!cachedDb) cachedDb = createDb(process.env.DATABASE_URL);
-  return cachedDb;
+  if (!globalForDb.__ttCachedDb) {
+    globalForDb.__ttCachedDb = createDb(process.env.DATABASE_URL);
+  }
+  return globalForDb.__ttCachedDb;
 }
 
 function normalizeLevel(raw: string | null | undefined): TournamentLevel {
@@ -265,6 +268,34 @@ export async function ensureTournamentInDb(
   }
 
   return tournament;
+}
+
+/**
+ * Lightweight tournament lookup for read endpoints (1 SELECT instead of scanning/seeding categories).
+ * Falls back to ensureTournamentInDb only if the tournament row does not exist yet.
+ */
+async function resolveTournamentForRead(db: Database, slug: string) {
+  const [existing] = await db
+    .select({
+      id: tournaments.id,
+      slug: tournaments.slug,
+      name: tournaments.name,
+      organiser: tournaments.organiser,
+      venue: tournaments.venue,
+      level: tournaments.level,
+      startDate: tournaments.startDate,
+      endDate: tournaments.endDate,
+      tablesCount: tournaments.tablesCount,
+      upiId: tournaments.upiId,
+      payeeName: tournaments.payeeName,
+      mode: tournaments.mode,
+      playAllRubbersInGroups: tournaments.playAllRubbersInGroups,
+    })
+    .from(tournaments)
+    .where(eq(tournaments.slug, slug))
+    .limit(1);
+  if (existing) return existing;
+  return ensureTournamentInDb(db, slug);
 }
 
 function chunkArray<T>(items: T[], size: number): T[][] {
@@ -852,139 +883,109 @@ export async function selectDashboardKPIsFromDb(
   db: Database,
   tournamentSlug: string,
 ): Promise<DashboardKPIs> {
-  const t = await ensureTournamentInDb(db, tournamentSlug);
+  const t = await resolveTournamentForRead(db, tournamentSlug);
 
-  const [entryRows, matchRows, teamRows, txRows] = await Promise.all([
+  const [entryAggRows, matchAggRows, teamAggRows, txAggRows, rubberAggRows] = await Promise.all([
     db
       .select({
-        entryStatus: entries.entryStatus,
-        categoryId: entries.categoryId,
+        total: sql<number>`count(*)::int`,
+        active: sql<number>`count(*) filter (where ${entries.entryStatus} = 'ACTIVE')::int`,
+        withdrawn: sql<number>`count(*) filter (where ${entries.entryStatus} = 'WITHDRAWN')::int`,
+        distinctCats: sql<number>`count(distinct ${entries.categoryId})::int`,
       })
       .from(entries)
       .where(eq(entries.tournamentId, t.id)),
     db
       .select({
-        id: matches.id,
-        matchKind: matches.matchKind,
-        stage: matches.stage,
-        status: matches.status,
+        directSeeds: sql<number>`count(*) filter (where ${matches.status} = 'DIRECT_SEED')::int`,
+        matchesTotal: sql<number>`count(*) filter (where ${matches.status} not in ('DIRECT_SEED', 'BYE', 'CANCELLED'))::int`,
+        matchesDone: sql<number>`count(*) filter (where ${matches.status} in ('DONE', 'WALKOVER', 'RETIRED'))::int`,
+        activeTables: sql<number>`count(*) filter (where ${matches.status} = 'ON_COURT')::int`,
+        groupTotal: sql<number>`count(*) filter (where ${matches.status} not in ('DIRECT_SEED', 'BYE', 'CANCELLED') and ${matches.stage} in ('STAGE_1_GROUP', 'TEAM_GROUP'))::int`,
+        groupDone: sql<number>`count(*) filter (where ${matches.status} in ('DONE', 'WALKOVER', 'RETIRED') and ${matches.stage} in ('STAGE_1_GROUP', 'TEAM_GROUP'))::int`,
+        koTotal: sql<number>`count(*) filter (where ${matches.status} not in ('DIRECT_SEED', 'BYE', 'CANCELLED') and ${matches.stage} not in ('STAGE_1_GROUP', 'TEAM_GROUP'))::int`,
+        koDone: sql<number>`count(*) filter (where ${matches.status} in ('DONE', 'WALKOVER', 'RETIRED') and ${matches.stage} not in ('STAGE_1_GROUP', 'TEAM_GROUP'))::int`,
+        tiesTotal: sql<number>`count(*) filter (where ${matches.status} not in ('DIRECT_SEED', 'BYE', 'CANCELLED') and ${matches.matchKind} = 'TEAM_TIE')::int`,
+        tiesDone: sql<number>`count(*) filter (where ${matches.status} in ('DONE', 'WALKOVER', 'RETIRED') and ${matches.matchKind} = 'TEAM_TIE')::int`,
       })
       .from(matches)
       .where(eq(matches.tournamentId, t.id)),
     db
       .select({
-        id: teamRosters.id,
-        categoryId: teamRosters.categoryId,
-        eligibilityStatus: teamRosters.eligibilityStatus,
+        total: sql<number>`count(*)::int`,
+        validLineups: sql<number>`count(*) filter (where ${teamRosters.eligibilityStatus} = 'VALID')::int`,
+        distinctCats: sql<number>`count(distinct ${teamRosters.categoryId})::int`,
       })
       .from(teamRosters)
       .where(eq(teamRosters.tournamentId, t.id)),
     db
       .select({
-        amountInr: paymentTransactions.amountInr,
-        verificationStatus: paymentTransactions.verificationStatus,
+        txCount: sql<number>`count(*)::int`,
+        verifiedCount: sql<number>`count(*) filter (where ${paymentTransactions.verificationStatus} = 'VERIFIED')::int`,
+        pendingCount: sql<number>`count(*) filter (where ${paymentTransactions.verificationStatus} = 'PENDING')::int`,
+        totalCollectedInr: sql<number>`coalesce(sum(${paymentTransactions.amountInr}) filter (where ${paymentTransactions.verificationStatus} in ('VERIFIED', 'PENDING')), 0)::int`,
       })
       .from(paymentTransactions)
       .where(eq(paymentTransactions.tournamentId, t.id)),
-  ]);
-
-  const tieMatchIds = matchRows
-    .filter((m) => m.matchKind === "TEAM_TIE")
-    .map((m) => m.id);
-  const rubberRows =
-    tieMatchIds.length > 0
-      ? await db
+    t.mode === "TEAM"
+      ? db
           .select({
-            status: rubbers.status,
-            isDead: rubbers.isDead,
-            winnerSide: rubbers.winnerSide,
+            played: sql<number>`count(*) filter (where not ${rubbers.isDead} and ${rubbers.status} <> 'DEAD' and ${rubbers.winnerSide} is not null)::int`,
+            dead: sql<number>`count(*) filter (where ${rubbers.isDead} or ${rubbers.status} = 'DEAD')::int`,
           })
           .from(rubbers)
-          .where(inArray(rubbers.matchId, tieMatchIds))
-      : [];
-
-  const activeEntries = entryRows.filter((e) => e.entryStatus === "ACTIVE").length;
-  const withdrawnEntries = entryRows.filter((e) => e.entryStatus === "WITHDRAWN").length;
-  const categoriesSet = new Set([
-    ...entryRows.map((e) => e.categoryId),
-    ...teamRows.map((tm) => tm.categoryId),
+          .innerJoin(matches, eq(rubbers.matchId, matches.id))
+          .where(eq(matches.tournamentId, t.id))
+      : Promise.resolve([{ played: 0, dead: 0 }]),
   ]);
 
-  let directSeeds = 0;
-  let matchesTotal = 0;
-  let matchesDone = 0;
-  let groupTotal = 0;
-  let groupDone = 0;
-  let koTotal = 0;
-  let koDone = 0;
-  let activeTables = 0;
-  let tiesTotal = 0;
-  let tiesDone = 0;
-
-  for (const m of matchRows) {
-    if (m.status === "DIRECT_SEED") {
-      directSeeds++;
-      continue;
-    }
-    if (m.status === "BYE" || m.status === "CANCELLED") continue;
-    matchesTotal++;
-    const isDone =
-      m.status === "DONE" || m.status === "WALKOVER" || m.status === "RETIRED";
-    if (isDone) matchesDone++;
-    if (m.status === "ON_COURT") activeTables++;
-    if (m.stage === "STAGE_1_GROUP" || m.stage === "TEAM_GROUP") {
-      groupTotal++;
-      if (isDone) groupDone++;
-    } else {
-      koTotal++;
-      if (isDone) koDone++;
-    }
-    if (m.matchKind === "TEAM_TIE") {
-      tiesTotal++;
-      if (isDone) tiesDone++;
-    }
-  }
-
-  let rubbersPlayed = 0;
-  let deadRubbers = 0;
-  for (const rb of rubberRows) {
-    if (rb.isDead || rb.status === "DEAD") deadRubbers++;
-    else if (rb.winnerSide !== null) rubbersPlayed++;
-  }
-
-  let verifiedCount = 0;
-  let pendingCount = 0;
-  let totalCollectedInr = 0;
-  for (const tx of txRows) {
-    if (tx.verificationStatus === "VERIFIED") {
-      verifiedCount++;
-      totalCollectedInr += tx.amountInr;
-    } else if (tx.verificationStatus === "PENDING") {
-      pendingCount++;
-      totalCollectedInr += tx.amountInr;
-    }
-  }
+  const eAgg = entryAggRows[0] ?? { total: 0, active: 0, withdrawn: 0, distinctCats: 0 };
+  const mAgg = matchAggRows[0] ?? {
+    directSeeds: 0,
+    matchesTotal: 0,
+    matchesDone: 0,
+    activeTables: 0,
+    groupTotal: 0,
+    groupDone: 0,
+    koTotal: 0,
+    koDone: 0,
+    tiesTotal: 0,
+    tiesDone: 0,
+  };
+  const tmAgg = teamAggRows[0] ?? { total: 0, validLineups: 0, distinctCats: 0 };
+  const txAgg = txAggRows[0] ?? {
+    txCount: 0,
+    verifiedCount: 0,
+    pendingCount: 0,
+    totalCollectedInr: 0,
+  };
+  const rbAgg = rubberAggRows[0] ?? { played: 0, dead: 0 };
 
   const counts = {
-    entries: entryRows.length,
-    activeEntries,
-    withdrawnEntries,
-    categories: categoriesSet.size,
-    matchesTotal,
-    matchesDone,
-    groupMatchesTotal: groupTotal,
-    groupMatchesDone: groupDone,
-    koMatchesTotal: koTotal,
-    koMatchesDone: koDone,
-    directSeeds,
-    activeTables,
-    teams: teamRows.length,
-    validLineups: teamRows.filter((tm) => tm.eligibilityStatus === "VALID").length,
-    tiesTotal,
-    tiesDone,
-    rubbersPlayed,
-    deadRubbers,
+    entries: Number(eAgg.total),
+    activeEntries: Number(eAgg.active),
+    withdrawnEntries: Number(eAgg.withdrawn),
+    categories: Math.max(Number(eAgg.distinctCats), Number(tmAgg.distinctCats)),
+    matchesTotal: Number(mAgg.matchesTotal),
+    matchesDone: Number(mAgg.matchesDone),
+    groupMatchesTotal: Number(mAgg.groupTotal),
+    groupMatchesDone: Number(mAgg.groupDone),
+    koMatchesTotal: Number(mAgg.koTotal),
+    koMatchesDone: Number(mAgg.koDone),
+    directSeeds: Number(mAgg.directSeeds),
+    activeTables: Number(mAgg.activeTables),
+    teams: Number(tmAgg.total),
+    validLineups: Number(tmAgg.validLineups),
+    tiesTotal: Number(mAgg.tiesTotal),
+    tiesDone: Number(mAgg.tiesDone),
+    rubbersPlayed: Number(rbAgg.played),
+    deadRubbers: Number(rbAgg.dead),
   };
+
+  const verifiedCount = Number(txAgg.verifiedCount);
+  const pendingCount = Number(txAgg.pendingCount);
+  const totalCollectedInr = Number(txAgg.totalCollectedInr);
+  const txRowsLength = Number(txAgg.txCount);
 
   const cards =
     t.mode === "TEAM"
@@ -1031,49 +1032,235 @@ export async function selectDashboardKPIsFromDb(
     counts,
     payments: {
       totalCollectedInr,
-      txCount: txRows.length,
+      txCount: txRowsLength,
       verifiedCount,
       pendingCount,
     },
   };
 }
 
+export interface MatchQueryOptions {
+  limit?: number;
+  status?: string;
+  stage?: string;
+  categoryId?: string;
+}
+
 /**
  * Direct Drizzle SELECT implementation of live matches, courtboard tables,
  * and team ties (with resolved player names, club names, tie lineups, and rubbers).
+ * Strictly scopes all queries to the active tournament and referenced IDs
+ * (never scans clubs, players, or team_roster_players across other tournaments).
  */
 export async function selectMatchesAndTiesFromDb(
   db: Database,
   tournamentSlug: string,
+  opts?: MatchQueryOptions,
 ) {
-  const t = await ensureTournamentInDb(db, tournamentSlug);
+  const t = await resolveTournamentForRead(db, tournamentSlug);
 
-  const [catRows, clubRows, playerRows, entryRows, teamRows, rosterLinkRows, matchRows] =
-    await Promise.all([
-      db.select().from(categories).where(eq(categories.tournamentId, t.id)),
-      db.select().from(clubs),
-      db.select().from(players),
-      db.select().from(entries).where(eq(entries.tournamentId, t.id)),
-      db.select().from(teamRosters).where(eq(teamRosters.tournamentId, t.id)),
-      db.select().from(teamRosterPlayers),
-      db.select().from(matches).where(eq(matches.tournamentId, t.id)),
-    ]);
+  // Wave 1: tournament-scoped core rows in parallel with minimal columns
+  const matchConds = [eq(matches.tournamentId, t.id)];
+  if (opts?.status) {
+    matchConds.push(eq(matches.status, opts.status as typeof matches.$inferSelect.status));
+  }
+  if (opts?.stage) {
+    matchConds.push(eq(matches.stage, opts.stage as typeof matches.$inferSelect.stage));
+  }
+  if (opts?.categoryId) {
+    matchConds.push(eq(matches.categoryId, opts.categoryId));
+  }
+
+  const [catRows, entryRows, teamRows, matchRows] = await Promise.all([
+    db
+      .select({
+        id: categories.id,
+        name: categories.name,
+        playAllRubbersInGroupsOverride: categories.playAllRubbersInGroupsOverride,
+      })
+      .from(categories)
+      .where(eq(categories.tournamentId, t.id)),
+    db
+      .select({
+        id: entries.id,
+        entryCode: entries.entryCode,
+        playerId: entries.playerId,
+        clubId: entries.clubId,
+      })
+      .from(entries)
+      .where(eq(entries.tournamentId, t.id)),
+    db
+      .select({
+        id: teamRosters.id,
+        teamCode: teamRosters.teamCode,
+        name: teamRosters.name,
+        categoryId: teamRosters.categoryId,
+        clubId: teamRosters.clubId,
+        seed: teamRosters.seed,
+        eligibilityStatus: teamRosters.eligibilityStatus,
+        eligibilityErrors: teamRosters.eligibilityErrors,
+      })
+      .from(teamRosters)
+      .where(eq(teamRosters.tournamentId, t.id)),
+    opts?.limit && opts.limit > 0
+      ? db
+          .select({
+            id: matches.id,
+            categoryId: matches.categoryId,
+            matchCode: matches.matchCode,
+            matchKind: matches.matchKind,
+            stage: matches.stage,
+            roundNum: matches.roundNum,
+            roundLabel: matches.roundLabel,
+            tableNo: matches.tableNo,
+            scheduledTime: matches.scheduledTime,
+            callStartedAt: matches.callStartedAt,
+            knockupEndsAt: matches.knockupEndsAt,
+            walkoverDeadlineAt: matches.walkoverDeadlineAt,
+            p1EntryId: matches.p1EntryId,
+            p2EntryId: matches.p2EntryId,
+            p1LabelOverride: matches.p1LabelOverride,
+            p2LabelOverride: matches.p2LabelOverride,
+            teamAId: matches.teamAId,
+            teamXId: matches.teamXId,
+            teamFormat: matches.teamFormat,
+            winThreshold: matches.winThreshold,
+            status: matches.status,
+            rawScore: matches.rawScore,
+            p1Games: matches.p1Games,
+            p2Games: matches.p2Games,
+            p1Points: matches.p1Points,
+            p2Points: matches.p2Points,
+            winnerSide: matches.winnerSide,
+            drawRef: matches.drawRef,
+            nextMatchId: matches.nextMatchId,
+            nextSide: matches.nextSide,
+            loserNextMatchId: matches.loserNextMatchId,
+            loserNextSide: matches.loserNextSide,
+            version: matches.version,
+            updatedAt: matches.updatedAt,
+          })
+          .from(matches)
+          .where(and(...matchConds))
+          .limit(Math.min(1000, Math.floor(opts.limit)))
+      : db
+          .select({
+            id: matches.id,
+            categoryId: matches.categoryId,
+            matchCode: matches.matchCode,
+            matchKind: matches.matchKind,
+            stage: matches.stage,
+            roundNum: matches.roundNum,
+            roundLabel: matches.roundLabel,
+            tableNo: matches.tableNo,
+            scheduledTime: matches.scheduledTime,
+            callStartedAt: matches.callStartedAt,
+            knockupEndsAt: matches.knockupEndsAt,
+            walkoverDeadlineAt: matches.walkoverDeadlineAt,
+            p1EntryId: matches.p1EntryId,
+            p2EntryId: matches.p2EntryId,
+            p1LabelOverride: matches.p1LabelOverride,
+            p2LabelOverride: matches.p2LabelOverride,
+            teamAId: matches.teamAId,
+            teamXId: matches.teamXId,
+            teamFormat: matches.teamFormat,
+            winThreshold: matches.winThreshold,
+            status: matches.status,
+            rawScore: matches.rawScore,
+            p1Games: matches.p1Games,
+            p2Games: matches.p2Games,
+            p1Points: matches.p1Points,
+            p2Points: matches.p2Points,
+            winnerSide: matches.winnerSide,
+            drawRef: matches.drawRef,
+            nextMatchId: matches.nextMatchId,
+            nextSide: matches.nextSide,
+            loserNextMatchId: matches.loserNextMatchId,
+            loserNextSide: matches.loserNextSide,
+            version: matches.version,
+            updatedAt: matches.updatedAt,
+          })
+          .from(matches)
+          .where(and(...matchConds)),
+  ]);
+
+  const teamIds = teamRows.map((tm) => tm.id);
+  const tieIds = matchRows.filter((m) => m.matchKind === "TEAM_TIE").map((m) => m.id);
+
+  // Wave 2: team links, lineups, rubbers (only if present) + referenced clubs/entry players
+  const basePlayerIds = new Set(entryRows.map((e) => e.playerId));
+  const clubIds = new Set<string>();
+  for (const e of entryRows) {
+    if (e.clubId) clubIds.add(e.clubId);
+  }
+  for (const tm of teamRows) {
+    if (tm.clubId) clubIds.add(tm.clubId);
+  }
+  const clubIdList = [...clubIds];
+  const basePlayerIdList = [...basePlayerIds];
+
+  const [rosterLinkRows, lineupRows, rubberRows, clubRows, basePlayerRows] = await Promise.all([
+    teamIds.length > 0
+      ? db
+          .select({
+            teamRosterId: teamRosterPlayers.teamRosterId,
+            playerId: teamRosterPlayers.playerId,
+            slotRole: teamRosterPlayers.slotRole,
+            rankOrder: teamRosterPlayers.rankOrder,
+          })
+          .from(teamRosterPlayers)
+          .where(inArray(teamRosterPlayers.teamRosterId, teamIds))
+      : Promise.resolve([]),
+    tieIds.length > 0
+      ? db.select().from(tieLineups).where(inArray(tieLineups.matchId, tieIds))
+      : Promise.resolve([]),
+    tieIds.length > 0
+      ? db.select().from(rubbers).where(inArray(rubbers.matchId, tieIds))
+      : Promise.resolve([]),
+    clubIdList.length > 0
+      ? db
+          .select({
+            id: clubs.id,
+            canonicalName: clubs.canonicalName,
+            isIndependent: clubs.isIndependent,
+          })
+          .from(clubs)
+          .where(inArray(clubs.id, clubIdList))
+      : Promise.resolve([]),
+    basePlayerIdList.length > 0
+      ? db
+          .select({
+            id: players.id,
+            fullName: players.fullName,
+            externalPlayerCode: players.externalPlayerCode,
+          })
+          .from(players)
+          .where(inArray(players.id, basePlayerIdList))
+      : Promise.resolve([]),
+  ]);
+
+  // Fetch any additional roster-only players (rare; only if a team has players without individual entries)
+  const extraRosterPlayerIds = [
+    ...new Set(rosterLinkRows.map((l) => l.playerId).filter((pid) => !basePlayerIds.has(pid))),
+  ];
+  const extraPlayerRows =
+    extraRosterPlayerIds.length > 0
+      ? await db
+          .select({
+            id: players.id,
+            fullName: players.fullName,
+            externalPlayerCode: players.externalPlayerCode,
+          })
+          .from(players)
+          .where(inArray(players.id, extraRosterPlayerIds))
+      : [];
 
   const catById = new Map(catRows.map((c) => [c.id, c]));
   const clubById = new Map(clubRows.map((c) => [c.id, c]));
-  const playerById = new Map(playerRows.map((p) => [p.id, p]));
+  const playerById = new Map([...basePlayerRows, ...extraPlayerRows].map((p) => [p.id, p]));
   const entryById = new Map(entryRows.map((e) => [e.id, e]));
   const teamById = new Map(teamRows.map((tm) => [tm.id, tm]));
   const matchCodeById = new Map(matchRows.map((m) => [m.id, m.matchCode]));
-
-  const tieIds = matchRows.filter((m) => m.matchKind === "TEAM_TIE").map((m) => m.id);
-  const [lineupRows, rubberRows] =
-    tieIds.length > 0
-      ? await Promise.all([
-          db.select().from(tieLineups).where(inArray(tieLineups.matchId, tieIds)),
-          db.select().from(rubbers).where(inArray(rubbers.matchId, tieIds)),
-        ])
-      : [[], []];
 
   const resolveEntryLabel = (entryUuid: string | null, override: string | null) => {
     if (!entryUuid) return { id: null, name: override ?? "TBD", club: "" };
@@ -1578,10 +1765,19 @@ export async function selectTournamentCategoriesFromDb(
   mode: TournamentMode;
   categories: TournamentCategorySummary[];
 }> {
-  const t = await ensureTournamentInDb(db, tournamentSlug);
+  const t = await resolveTournamentForRead(db, tournamentSlug);
 
   const [catRows, entryRows, teamRows, matchRows] = await Promise.all([
-    db.select().from(categories).where(eq(categories.tournamentId, t.id)),
+    db
+      .select({
+        id: categories.id,
+        code: categories.code,
+        name: categories.name,
+        eventKind: categories.eventKind,
+        gender: categories.gender,
+      })
+      .from(categories)
+      .where(eq(categories.tournamentId, t.id)),
     db
       .select({
         categoryId: entries.categoryId,

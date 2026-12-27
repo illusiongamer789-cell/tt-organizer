@@ -87,13 +87,37 @@ export default function TournamentDeskPage() {
 
   const refreshKpis = async (slug = activeSlug) => {
     if (!slug) return;
-    setLoadingKpis(true);
+    let hasCached = false;
+    try {
+      const saved = localStorage.getItem(`tt-kpi-cache:${slug}`);
+      if (saved) {
+        const parsed = JSON.parse(saved) as DashboardKPIs;
+        if (parsed && parsed.tournamentId === slug) {
+          setKpis(parsed);
+          setLoadingKpis(false);
+          hasCached = true;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    if (!hasCached) setLoadingKpis(true);
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12_000);
     try {
       const res = await fetch(`/api/v1/tournaments/${encodeURIComponent(slug)}/dashboard`, {
         cache: "no-store",
+        signal: controller.signal,
       });
       if (res.ok) {
-        setKpis((await res.json()) as DashboardKPIs);
+        const data = (await res.json()) as DashboardKPIs;
+        setKpis(data);
+        try {
+          localStorage.setItem(`tt-kpi-cache:${slug}`, JSON.stringify(data));
+        } catch {
+          // Ignore quota errors
+        }
       } else {
         pushToast({
           variant: "error",
@@ -102,8 +126,9 @@ export default function TournamentDeskPage() {
         });
       }
     } catch {
-      // Offline — keep last rendered KPIs
+      // Offline or timeout — keep last rendered KPIs
     } finally {
+      window.clearTimeout(timer);
       setLoadingKpis(false);
     }
   };

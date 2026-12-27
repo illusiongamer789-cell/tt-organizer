@@ -31,16 +31,86 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   const [rubberScores, setRubberScores] = useState<Record<string, string>>({});
   const [subReason, setSubReason] = useState("");
 
-  const loadData = async (slug = activeSlug): Promise<boolean> => {
-    if (!slug) return false;
-    setLoadingMatches(true);
-    let ok = false;
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const readMatchesCache = (slug: string) => {
     try {
-      const res = await staffFetch(
-        `/api/v1/tournaments/${encodeURIComponent(slug)}/matches`,
-        { method: "GET", cache: "no-store" },
-        { getHeaders: auth.getAuthHeaders },
+      const raw = localStorage.getItem(`tt-matches-cache:${slug}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        matches?: StoredMatch[];
+        teamTies?: TeamTieState[];
+      };
+      if (!Array.isArray(parsed.matches)) return null;
+      return {
+        matches: parsed.matches,
+        teamTies: Array.isArray(parsed.teamTies) ? parsed.teamTies : [],
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const writeMatchesCache = (
+    slug: string,
+    nextMatches: StoredMatch[],
+    nextTies: TeamTieState[],
+  ) => {
+    try {
+      localStorage.setItem(
+        `tt-matches-cache:${slug}`,
+        JSON.stringify({ matches: nextMatches, teamTies: nextTies }),
       );
+    } catch {
+      // Ignore quota errors on very large tournaments
+    }
+  };
+
+  const loadData = async (slug = activeSlug): Promise<boolean> => {
+    if (!slug) {
+      setLoadingMatches(false);
+      return false;
+    }
+
+    const cached = readMatchesCache(slug);
+    if (cached && cached.matches.length > 0) {
+      setMatches((prev) => (prev.length > 0 ? prev : cached.matches));
+      setTies((prev) => (prev.length > 0 ? prev : cached.teamTies));
+      setSelectedMatchId((prev) =>
+        prev && cached.matches.some((m) => m.id === prev)
+          ? prev
+          : (cached.matches[0]?.id ?? ""),
+      );
+      setLoadingMatches(false);
+      setIsRefreshing(true);
+    } else {
+      setLoadingMatches(true);
+    }
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
+    let ok = false;
+
+    const fetchMatchesPromise = fetch(
+      `/api/v1/tournaments/${encodeURIComponent(slug)}/matches`,
+      { method: "GET", cache: "no-store", signal: controller.signal },
+    );
+    const countQueuePromise = (async () => {
+      try {
+        const db = getOfflineDb();
+        return await db.mutations.where("status").equals("PENDING").count();
+      } catch {
+        return 0;
+      }
+    })();
+
+    try {
+      const [res, queueCount] = await Promise.all([
+        fetchMatchesPromise,
+        countQueuePromise,
+      ]);
+      setPendingQueue(queueCount);
+
       if (res.ok) {
         const data = (await res.json()) as {
           matches?: StoredMatch[];
@@ -51,6 +121,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         setMatches(nextMatches);
         setTies(nextTies);
         setLoadError("");
+        writeMatchesCache(slug, nextMatches, nextTies);
         setSelectedMatchId((prev) =>
           prev && nextMatches.some((m) => m.id === prev)
             ? prev
@@ -66,21 +137,22 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         setLoadError(msg);
       }
     } catch (err) {
+      const q = await countQueuePromise;
+      setPendingQueue(q);
+      const isTimeout = (err as { name?: string })?.name === "AbortError";
       setLoadError(
         typeof navigator !== "undefined" && !navigator.onLine
-          ? "Offline — showing cached/queued state."
-          : err instanceof Error
-            ? `Failed to load matches: ${err.message}`
-            : "Network error loading matches.",
+          ? "Offline — showing cached matches if available."
+          : isTimeout
+            ? "Request timed out loading matches — tap Retry."
+            : err instanceof Error
+              ? `Failed to load matches: ${err.message}`
+              : "Network error loading matches.",
       );
     } finally {
+      window.clearTimeout(timeoutId);
       setLoadingMatches(false);
-    }
-    try {
-      const db = getOfflineDb();
-      setPendingQueue(await db.mutations.where("status").equals("PENDING").count());
-    } catch {
-      setPendingQueue(0);
+      setIsRefreshing(false);
     }
     return ok;
   };
@@ -88,6 +160,9 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   useEffect(() => {
     setOnline(navigator.onLine);
     setSelectedMatchId("");
+    setMatches([]);
+    setTies([]);
+    setLoadError("");
     void loadData(activeSlug);
     const onOnline = async () => {
       setOnline(true);
@@ -115,7 +190,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       window.removeEventListener("offline", onOffline);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSlug, auth.accessToken, auth.role]);
+  }, [activeSlug]);
 
   const selectedMatch = matches.find((m) => m.id === selectedMatchId) ?? null;
 
@@ -297,9 +372,18 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       </div>
 
       {loadError && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
-          <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>{loadError}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadData(activeSlug)}
+            className="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -308,13 +392,17 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
           <h2 className="text-sm font-bold text-slate-900">
             Individual Match Score Entry
             <span className="ml-2 text-xs font-normal text-slate-500 tabular-nums">
-              {loadingMatches ? "(loading...)" : `(${matches.length} matches)`}
+              {loadingMatches && matches.length === 0
+                ? "(loading...)"
+                : isRefreshing
+                  ? `(${matches.length} · refreshing...)`
+                  : `(${matches.length} matches)`}
             </span>
           </h2>
           <select
             value={selectedMatchId}
             onChange={(e) => setSelectedMatchId(e.target.value)}
-            disabled={loadingMatches || matches.length === 0}
+            disabled={loadingMatches && matches.length === 0}
             className="max-w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60"
           >
             {loadingMatches && matches.length === 0 && (
@@ -322,7 +410,7 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
             )}
             {!loadingMatches && matches.length === 0 && (
               <option value="">
-                {loadError ? "Failed to load matches — tap Sync to retry" : "No matches found"}
+                {loadError ? "Failed to load — tap Retry" : "No matches found"}
               </option>
             )}
             {matches.map((m) => (
@@ -332,6 +420,22 @@ function UmpireWorkspace({ auth }: { auth: ActiveStaffAuth }) {
             ))}
           </select>
         </div>
+
+        {loadingMatches && matches.length === 0 && (
+          <div className="mt-4 space-y-3 animate-pulse">
+            <div className="h-14 rounded-xl bg-slate-100" />
+            <div className="grid grid-cols-3 gap-3">
+              <div className="h-11 rounded-xl bg-slate-100" />
+              <div className="h-11 rounded-xl bg-slate-100" />
+              <div className="h-11 rounded-xl bg-slate-100" />
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <div className="h-11 rounded-xl bg-slate-100" />
+              <div className="h-11 rounded-xl bg-slate-100" />
+              <div className="h-11 rounded-xl bg-slate-100" />
+            </div>
+          </div>
+        )}
 
         {selectedMatch && (
           <div className="mt-4 space-y-4">
