@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
@@ -303,18 +304,26 @@ export function ImporterWizard({
     }
   };
 
-  const handleValidatePreview = async () => {
-    if (!file || !activeSheet) return;
+  const previewSeqRef = useRef(0);
+
+  const runPreviewValidation = async (
+    targetKind: IntakeKind,
+    targetSheet: SheetInspection,
+    targetMapping: ColumnMapping,
+    targetUseManual: boolean,
+  ) => {
+    if (!file) return;
+    const seq = ++previewSeqRef.current;
     setValidating(true);
     setConfirmGuardrail(false);
     try {
       const form = new FormData();
-      form.append("kind", kind);
+      form.append("kind", targetKind);
       form.append("file", file);
-      form.append("sheetName", activeSheet.name);
-      form.append("headerRowIndex", String(activeSheet.headerRowIndex));
-      if (useManualMapping && activeSheet.detectedLayout !== "MATRIX") {
-        form.append("columnMapping", JSON.stringify(columnMapping));
+      form.append("sheetName", targetSheet.name);
+      form.append("headerRowIndex", String(targetSheet.headerRowIndex));
+      if (targetUseManual && targetSheet.detectedLayout !== "MATRIX") {
+        form.append("columnMapping", JSON.stringify(targetMapping));
       }
       if (defaultCategory) {
         form.append("defaultCategory", defaultCategory);
@@ -329,7 +338,11 @@ export function ImporterWizard({
         diff?: MergeDiffSummary;
         error?: string;
       };
+      if (seq !== previewSeqRef.current) return;
       if (!res.ok || !data.preview) {
+        setPreview(null);
+        setDiff(null);
+        setRawJson("");
         pushToast({
           variant: "error",
           title: res.status === 401 ? "Sign in required" : "Validation failed",
@@ -343,14 +356,44 @@ export function ImporterWizard({
       setFilter("ALL");
       setStep(3);
     } catch (err) {
+      if (seq !== previewSeqRef.current) return;
+      setPreview(null);
+      setDiff(null);
+      setRawJson("");
       pushToast({
         variant: "error",
         title: "Validation error",
         message: err instanceof Error ? err.message : "Network error.",
       });
     } finally {
-      setValidating(false);
+      if (seq === previewSeqRef.current) {
+        setValidating(false);
+      }
     }
+  };
+
+  const handleValidatePreview = async () => {
+    if (!file || !activeSheet) return;
+    await runPreviewValidation(kind, activeSheet, columnMapping, useManualMapping);
+  };
+
+  const handleKindChange = (next: IntakeKind) => {
+    // Invalidate any in-flight preview request from the previous mode
+    previewSeqRef.current++;
+    setKind(next);
+    setPreview(null);
+    setDiff(null);
+    setRawJson("");
+    setConfirmGuardrail(false);
+    setFilter("ALL");
+
+    if (!file || !activeSheet) return;
+
+    const nextMapping = activeSheet.suggestedMapping[next] ?? {};
+    const nextUseManual = activeSheet.detectedLayout !== "MATRIX";
+    setColumnMapping(nextMapping);
+    setUseManualMapping(nextUseManual);
+    void runPreviewValidation(next, activeSheet, nextMapping, nextUseManual);
   };
 
   const handleCommit = async () => {
@@ -492,6 +535,29 @@ export function ImporterWizard({
       unmatchedPolicy === "CREATE_PLACEHOLDER" &&
       Boolean(diff && diff.unmatchedCount > 0));
 
+  const rankingPreview =
+    kind === "ranking" && preview && "rows" in preview
+      ? (preview as RankingImportPreview)
+      : null;
+  const totalSeedCandidates = rankingPreview
+    ? rankingPreview.rows.filter((r) => r.rank != null && r.rank > 0).length
+    : 0;
+  const hasRankColumnMapped =
+    columnMapping.seed !== null && columnMapping.seed !== undefined && columnMapping.seed >= 0;
+  const looksLikeEntriesFile = Boolean(
+    file &&
+      /\b(entri|entry|entries|registr|roster|player[\s_-]*list|forms?)\b/i.test(file.name) &&
+      !/\b(rank|ranking|seed|seeding|merit|points)\b/i.test(file.name),
+  );
+  const rankingHasNoSeeds = kind === "ranking" && Boolean(preview) && totalSeedCandidates === 0;
+  const rankingApplyDisabled =
+    kind === "ranking" &&
+    (validating ||
+      totalSeedCandidates === 0 ||
+      (Boolean(diff) &&
+        diff!.updatedCount === 0 &&
+        !(unmatchedPolicy === "CREATE_PLACEHOLDER" && diff!.unmatchedCount > 0)));
+
   const fieldDefs = IMPORT_FIELD_DEFS[kind];
 
   const badgeStyle: Record<DiagnosticRow["bucket"], string> = {
@@ -514,14 +580,9 @@ export function ImporterWizard({
 
         <select
           value={kind}
-          onChange={(e) => {
-            const next = e.target.value as IntakeKind;
-            setKind(next);
-            setPreview(null);
-            setDiff(null);
-            if (file && sheets.length > 0) setStep(2);
-          }}
-          className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+          disabled={committing}
+          onChange={(e) => handleKindChange(e.target.value as IntakeKind)}
+          className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60"
         >
           <option value="entries">Entries (Matrix / Flat)</option>
           <option value="ranking">Ranking / Seeding</option>
@@ -788,6 +849,22 @@ export function ImporterWizard({
             </div>
           )}
 
+          {/* Re-parsing state when switching mode on Step 3 */}
+          {step === 3 && validating && !preview && (
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-10 text-xs font-semibold text-indigo-800">
+              <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+              <span>
+                Re-parsing &ldquo;{activeSheet?.name ?? file?.name}&rdquo; as{" "}
+                {kind === "ranking"
+                  ? "Ranking / Seeding"
+                  : kind === "team_rosters"
+                    ? "Team Rosters"
+                    : "Entries"}
+                …
+              </span>
+            </div>
+          )}
+
           {/* STEP 3: Diff Impact Summary, Diagnostic Filters, Error CSV & Safe Commit */}
           {step === 3 && preview && diff && (
             <div className="space-y-4">
@@ -1009,6 +1086,36 @@ export function ImporterWizard({
                 </div>
               )}
 
+              {/* Inline Guard when Ranking mode finds 0 seed candidates */}
+              {rankingHasNoSeeds && (
+                <div className="flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <div>
+                      <div className="font-semibold">
+                        No rank / seed candidates found in &ldquo;{activeSheet?.name ?? file?.name}&rdquo;
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-amber-900">
+                        {looksLikeEntriesFile
+                          ? `"${file?.name}" looks like an entries file, not a ranking/seeding sheet. Switch the mode dropdown to Entries or upload a ranking file.`
+                          : !hasRankColumnMapped && activeSheet?.detectedLayout !== "MATRIX"
+                            ? "No Rank / Seed column is mapped. Go back to Step 2 and map the Rank/Seed column, or upload a ranking sheet."
+                            : "No rows with a positive numeric rank or seed were parsed. Check your worksheet tab, column mapping, or upload a ranking sheet."}
+                      </p>
+                    </div>
+                  </div>
+                  {looksLikeEntriesFile && (
+                    <button
+                      type="button"
+                      onClick={() => handleKindChange("entries")}
+                      className="shrink-0 rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                    >
+                      Switch to Entries
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Actions */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
@@ -1022,7 +1129,11 @@ export function ImporterWizard({
 
                 <button
                   type="button"
-                  disabled={committing || (needsGuardrailCheck && !confirmGuardrail)}
+                  disabled={
+                    committing ||
+                    rankingApplyDisabled ||
+                    (needsGuardrailCheck && !confirmGuardrail)
+                  }
                   onClick={() => void handleCommit()}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
