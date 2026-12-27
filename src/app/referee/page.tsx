@@ -7,7 +7,8 @@ import { StaffAuthGate, type ActiveStaffAuth } from "@/components/StaffAuthGate"
 import { useTournament } from "@/components/TournamentContext";
 import { useToast } from "@/components/ToastContext";
 import { staffFetch } from "@/lib/supabase-client";
-import { AlertTriangle, Check, Copy, Send, Wrench } from "lucide-react";
+import { DrawsViewer } from "@/components/DrawsViewer";
+import { AlertTriangle, Check, Code2, Copy, RefreshCw, Send, Wrench } from "lucide-react";
 
 interface CategoryOption {
   id: string;
@@ -46,22 +47,52 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
   const [loadingCats, setLoadingCats] = useState<boolean>(true);
   const [catsError, setCatsError] = useState<string>("");
   const [selectedCategory, setSelectedCategory] = useState<string>("");
+  const [drawsRefreshKey, setDrawsRefreshKey] = useState<number>(0);
   const [output, setOutput] = useState<string>("");
   const [whatsapp, setWhatsapp] = useState<string>("");
   const [copied, setCopied] = useState(false);
 
   const loadCategories = useCallback(
     async (slug: string) => {
-      if (!slug) return;
-      setLoadingCats(true);
+      if (!slug) {
+        setLoadingCats(false);
+        return;
+      }
+      const cacheKey = `tt-cats-cache:${slug}`;
+      let hadCached = false;
+      try {
+        const cached = localStorage.getItem(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached) as { mode?: string; categories?: CategoryOption[] };
+          const list = Array.isArray(parsed.categories) ? parsed.categories : [];
+          if (list.length > 0) {
+            const mode = parsed.mode ?? activeTournament?.mode ?? "GROUPS_TO_KO";
+            setTournamentMode(mode);
+            setCategories(list);
+            const firstEligible = list.find((c) => getParticipantCount(c, mode) >= 2);
+            setSelectedCategory((prev) =>
+              prev && list.some((c) => c.name === prev) ? prev : (firstEligible?.name ?? list[0]?.name ?? ""),
+            );
+            setLoadingCats(false);
+            hadCached = true;
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      if (!hadCached) setLoadingCats(true);
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 12_000);
       try {
         const res = await fetch(`/api/v1/tournaments/${encodeURIComponent(slug)}/categories`, {
           cache: "no-store",
+          signal: controller.signal,
         });
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as { error?: string };
           setCatsError(err.error ?? `Failed to load categories (HTTP ${res.status}).`);
-          setCategories([]);
+          if (!hadCached) setCategories([]);
           return;
         }
         const data = (await res.json()) as {
@@ -73,6 +104,11 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         setTournamentMode(mode);
         setCategories(list);
         setCatsError("");
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify({ mode, categories: list }));
+        } catch {
+          // Ignore quota errors
+        }
 
         const firstEligible = list.find((c) => getParticipantCount(c, mode) >= 2);
         setSelectedCategory((prev) => {
@@ -82,8 +118,16 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
           return firstEligible?.name ?? list[0]?.name ?? "";
         });
       } catch (err) {
-        setCatsError(err instanceof Error ? err.message : "Network error loading categories.");
+        const isTimeout = (err as { name?: string })?.name === "AbortError";
+        setCatsError(
+          isTimeout
+            ? "Timed out loading categories — tap Retry."
+            : err instanceof Error
+              ? err.message
+              : "Network error loading categories.",
+        );
       } finally {
+        window.clearTimeout(timer);
         setLoadingCats(false);
       }
     },
@@ -92,6 +136,7 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
 
   useEffect(() => {
     setSelectedCategory("");
+    setCatsError("");
     void loadCategories(activeSlug);
   }, [activeSlug, loadCategories]);
 
@@ -136,6 +181,9 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         title: res.ok ? "Bulk scores processed" : `Bulk score error (HTTP ${res.status})`,
         message: data.error,
       });
+      if (res.ok) {
+        setDrawsRefreshKey((k) => k + 1);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network error.";
       setOutput(JSON.stringify({ error: msg }, null, 2));
@@ -167,6 +215,7 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
       });
       if (res.ok) {
         void loadCategories(activeSlug);
+        setDrawsRefreshKey((k) => k + 1);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network error.";
@@ -238,9 +287,18 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
           </label>
 
           {catsError && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{catsError}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+              <span className="inline-flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                {catsError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadCategories(activeSlug)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+              >
+                <RefreshCw className="h-3 w-3" /> Retry
+              </button>
             </div>
           )}
 
@@ -349,13 +407,22 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         </section>
       </div>
 
+      <DrawsViewer
+        activeSlug={activeSlug}
+        selectedCategoryName={selectedCategory}
+        refreshKey={drawsRefreshKey}
+        onSelectCategory={(catName) => setSelectedCategory(catName)}
+      />
+
       {output && (
-        <section className="rounded-2xl border border-slate-200 bg-slate-900 p-4 text-slate-100 shadow-xs">
-          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            API Response
-          </div>
-          <pre className="max-h-64 overflow-auto font-mono text-xs">{output}</pre>
-        </section>
+        <details className="rounded-2xl border border-slate-200 bg-slate-50 shadow-xs">
+          <summary className="flex cursor-pointer items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900">
+            <Code2 className="h-3.5 w-3.5" /> Raw API Response
+          </summary>
+          <pre className="max-h-64 overflow-auto rounded-b-2xl bg-slate-900 p-4 font-mono text-xs text-slate-100">
+            {output}
+          </pre>
+        </details>
       )}
     </main>
   );

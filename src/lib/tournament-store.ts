@@ -62,6 +62,20 @@ import {
   type TournamentCategorySummary,
 } from "@/db/repository";
 import {
+  buildTournamentSnapshotFromDb,
+  generateDrawInDb,
+  generateGroupsInDb,
+  manageTieLineupInDb,
+  recomputeGroupStandingsInDb,
+  recordRubberScoreInDb,
+  registerPublicPlayerInDb,
+  repairDrawsInDb,
+  selectDrawsAndBracketsFromDb,
+  updateMatchStatusInDb,
+} from "@/db/tournament-ops";
+import { matches } from "@/db/schema";
+import { and, eq } from "drizzle-orm";
+import {
   slugifyTournamentCode,
   type TournamentLevel,
   type TournamentSummary,
@@ -1776,6 +1790,19 @@ export async function recordMatchScoreAsync(
   if (db) {
     const res = await recordMatchScoreInDbTx(db, tournamentId, matchId, input);
     if (!res.replayed) {
+      // Recompute group standings if this match belongs to a group
+      const [mRow] = await db
+        .select({
+          tournamentId: matches.tournamentId,
+          categoryId: matches.categoryId,
+          groupId: matches.groupId,
+        })
+        .from(matches)
+        .where(and(eq(matches.matchCode, matchId)))
+        .limit(1);
+      if (mRow?.groupId) {
+        await recomputeGroupStandingsInDb(db, mRow.tournamentId, mRow.categoryId, mRow.groupId);
+      }
       publishCourtboardEvent(tournamentId, "match.updated", {
         matchId: res.match.id,
         status: res.match.status,
@@ -2320,6 +2347,171 @@ export async function commitImportBatchAsync(
       duplicateCrossTeamCount: p.duplicateCrossTeamCount,
     },
   };
+}
+
+export async function registerPublicPlayerAsync(
+  tournamentId: string,
+  payload: Parameters<typeof registerPublicPlayer>[1],
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    return registerPublicPlayerInDb(db, tournamentId, payload);
+  }
+  return registerPublicPlayer(tournamentId, payload);
+}
+
+export async function generateGroupsForCategoryAsync(
+  tournamentId: string,
+  categoryIdOrName: string,
+  opts: Parameters<typeof generateGroupsForCategory>[2] = {},
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    const res = await generateGroupsInDb(db, tournamentId, categoryIdOrName, opts);
+    publishCourtboardEvent(tournamentId, "match.updated", {
+      category: res.categoryName,
+      groupsCount: res.groupsCount,
+    });
+    return res;
+  }
+  return generateGroupsForCategory(tournamentId, categoryIdOrName, opts);
+}
+
+export async function generateDrawForCategoryAsync(
+  tournamentId: string,
+  categoryIdOrName: string,
+  opts: Parameters<typeof generateDrawForCategory>[2] = {},
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    const res = await generateDrawInDb(db, tournamentId, categoryIdOrName, opts);
+    publishCourtboardEvent(tournamentId, "match.updated", {
+      category: res.categoryName,
+      stage: res.stage,
+    });
+    return res;
+  }
+  return generateDrawForCategory(tournamentId, categoryIdOrName, opts);
+}
+
+export async function repairDrawsForCategoryAsync(
+  tournamentId: string,
+  categoryIdOrName: string,
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    return repairDrawsInDb(db, tournamentId, categoryIdOrName);
+  }
+  return repairDrawsForCategory(tournamentId, categoryIdOrName);
+}
+
+export async function updateMatchStatusAndTimerAsync(
+  tournamentId: string,
+  matchId: string,
+  input: Parameters<typeof updateMatchStatusAndTimer>[2],
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    const updated = await updateMatchStatusInDb(db, tournamentId, matchId, input);
+    publishCourtboardEvent(
+      tournamentId,
+      input.status === "CALLED" ? "table.called" : "timer.updated",
+      {
+        matchId: updated.id,
+        tableNo: updated.tableNo,
+        status: updated.status,
+        knockupEndsAt: updated.knockupEndsAt,
+        walkoverDeadlineAt: updated.walkoverDeadlineAt,
+      },
+    );
+    return updated;
+  }
+  return updateMatchStatusAndTimer(tournamentId, matchId, input);
+}
+
+export async function manageTieLineupAsync(
+  tournamentId: string,
+  tieId: string,
+  action: Parameters<typeof manageTieLineup>[2],
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    const tie = await manageTieLineupInDb(db, tournamentId, tieId, action);
+    publishCourtboardEvent(tournamentId, "rubber.updated", { tieId });
+    return tie;
+  }
+  return manageTieLineup(tournamentId, tieId, action);
+}
+
+export async function recordRubberScoreAsync(
+  tournamentId: string,
+  rubberIdOrKey: string,
+  input: Parameters<typeof recordRubberScore>[2],
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    const res = await recordRubberScoreInDb(db, tournamentId, rubberIdOrKey, input);
+    if (!res.replayed) {
+      publishCourtboardEvent(tournamentId, "rubber.updated", {
+        rubberId: rubberIdOrKey,
+      });
+    }
+    return res;
+  }
+  return recordRubberScore(tournamentId, rubberIdOrKey, input);
+}
+
+export async function getDrawsAndBracketsAsync(
+  tournamentId: string,
+  opts?: { category?: string },
+) {
+  const db = getDbIfConfigured();
+  if (db) {
+    return selectDrawsAndBracketsFromDb(db, tournamentId, opts);
+  }
+  // In-memory fallback for local tests without DATABASE_URL
+  const t = getOrCreateTournament(tournamentId);
+  const categoriesList = [...new Set([...t.entries.map((e) => e.categoryName), ...t.groupsByCat.keys(), ...t.bracketsByCat.keys()])]
+    .sort()
+    .map((name) => ({
+      id: name,
+      code: prefixOf(name),
+      name,
+      eventKind: "SINGLES" as const,
+      activeEntries: t.entries.filter((e) => e.categoryName === name && e.entryStatus === "ACTIVE").length,
+      seededEntries: t.entries.filter((e) => e.categoryName === name && e.entryStatus === "ACTIVE" && e.seed !== null).length,
+      groupMatches: [...t.matches.values()].filter((m) => m.categoryName === name && m.stage === "STAGE_1_GROUP").length,
+      koMatches: [...t.matches.values()].filter((m) => m.categoryName === name && m.stage !== "STAGE_1_GROUP" && m.status !== "DIRECT_SEED").length,
+      directSeeds: [...t.matches.values()].filter((m) => m.categoryName === name && m.status === "DIRECT_SEED").length,
+    }));
+  const target =
+    (opts?.category ? categoriesList.find((c) => c.name.toLowerCase() === opts.category!.toLowerCase() || c.id === opts.category) : undefined) ??
+    categoriesList[0] ??
+    null;
+  const catMatches = target ? [...t.matches.values()].filter((m) => m.categoryName === target.name) : [];
+  const roundsMap = new Map<string, { roundNum: number; roundLabel: string; matches: typeof catMatches }>();
+  for (const m of catMatches.filter((x) => x.stage !== "STAGE_1_GROUP" && x.status !== "DIRECT_SEED")) {
+    const key = `${m.roundNum}|${m.roundLabel}`;
+    if (!roundsMap.has(key)) roundsMap.set(key, { roundNum: m.roundNum, roundLabel: m.roundLabel, matches: [] });
+    roundsMap.get(key)!.matches.push(m);
+  }
+  return {
+    tournament: { slug: t.slug, name: t.name, mode: t.mode, venue: t.venue, tablesCount: t.tablesCount },
+    categories: categoriesList,
+    selectedCategory: target,
+    directSeeds: catMatches.filter((m) => m.status === "DIRECT_SEED").map((m) => ({ id: m.id, name: m.p1Name, club: m.p1Club, seed: null })),
+    groups: [],
+    bracketRounds: [...roundsMap.values()].sort((a, b) => a.roundNum - b.roundNum),
+    teamTies: [],
+  };
+}
+
+export async function buildTournamentSnapshotAsync(tournamentId: string) {
+  const db = getDbIfConfigured();
+  if (db) {
+    return buildTournamentSnapshotFromDb(db, tournamentId);
+  }
+  return buildTournamentJsonSnapshot(tournamentId);
 }
 
 // Keep unused Drizzle helpers referenced cleanly for future synchronous commit path

@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { repairDrawsForCategory } from "@/lib/tournament-store";
+import { repairDrawsForCategoryAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -11,12 +11,16 @@ export async function POST(
   try {
     const { id: categoryId } = await context.params;
     const body = (await request.json().catch(() => ({}))) as { tournamentId?: string };
-    const res = repairDrawsForCategory(body.tournamentId ?? "bdttc-2026", categoryId);
+    if (!body.tournamentId) {
+      return Response.json({ error: "Missing tournamentId." }, { status: 400 });
+    }
+    const res = await repairDrawsForCategoryAsync(body.tournamentId, categoryId);
     return Response.json(res);
   } catch (err) {
+    const status = (err as { status?: number })?.status ?? 400;
     return Response.json(
       { error: err instanceof Error ? err.message : "Draw repair failed." },
-      { status: 400 },
+      { status },
     );
   }
 }

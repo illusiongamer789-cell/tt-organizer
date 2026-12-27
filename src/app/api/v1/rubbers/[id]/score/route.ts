@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { ConflictError, recordRubberScore } from "@/lib/tournament-store";
+import { ConflictError, recordRubberScoreAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -23,13 +23,16 @@ export async function POST(
       expectedVersion?: number;
       clientMutationId?: string;
     };
+    if (!body.tournamentId) {
+      return Response.json({ error: "Missing tournamentId." }, { status: 400 });
+    }
 
     const clientMutationId =
       request.headers.get("idempotency-key") ??
       body.clientMutationId ??
       `rubber-${rubberId}-${Date.now()}`;
 
-    const res = recordRubberScore(body.tournamentId ?? "bdttc-2026", rubberId, {
+    const res = await recordRubberScoreAsync(body.tournamentId, rubberId, {
       tieId: body.tieId,
       rubberCode: body.rubberCode,
       rawScore: body.rawScore,
@@ -52,9 +55,10 @@ export async function POST(
         { status: 409 },
       );
     }
+    const status = (err as { status?: number })?.status ?? 400;
     return Response.json(
       { error: err instanceof Error ? err.message : "Rubber score failed." },
-      { status: 400 },
+      { status },
     );
   }
 }

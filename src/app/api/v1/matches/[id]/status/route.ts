@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { updateMatchStatusAndTimer } from "@/lib/tournament-store";
+import { updateMatchStatusAndTimerAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -22,12 +22,16 @@ export async function POST(
       startNoShowMins?: number;
       winnerSide?: 1 | 2;
     };
-    const updated = updateMatchStatusAndTimer(body.tournamentId ?? "bdttc-2026", matchId, body);
+    if (!body.tournamentId) {
+      return Response.json({ error: "Missing tournamentId." }, { status: 400 });
+    }
+    const updated = await updateMatchStatusAndTimerAsync(body.tournamentId, matchId, body);
     return Response.json({ match: updated });
   } catch (err) {
+    const status = (err as { status?: number })?.status ?? 400;
     return Response.json(
       { error: err instanceof Error ? err.message : "Status update failed." },
-      { status: 400 },
+      { status },
     );
   }
 }

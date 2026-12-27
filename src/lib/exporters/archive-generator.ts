@@ -1,40 +1,45 @@
 import { zipSync, strToU8 } from "fflate";
 import * as XLSX from "xlsx";
 import {
-  buildAndSavePressResult,
-  buildTournamentJsonSnapshot,
-  getOrCreateTournament,
+  buildAndSavePressResultAsync,
+  buildTournamentSnapshotAsync,
+  listMatchesAndTiesAsync,
 } from "@/lib/tournament-store";
 import { generatePressResultPdf, generateScoreSheetsPdf } from "./pdf-generator";
 
 /**
  * Builds a 1-click offline backup ZIP archive containing:
- * - `tournament.json` (complete relational snapshot for exact restore)
+ * - `tournament.json` (complete relational snapshot from Postgres when configured)
  * - `tournament.xlsx` (human-readable multi-tab Excel workbook)
  * - `scoresheets.pdf` (exact 2-per-A4 portrait cards)
  * - `press-result.pdf` (Roll of Honour & Key Results bulletin)
  */
 export async function buildTournamentArchiveZip(tournamentId: string): Promise<Uint8Array> {
-  const t = getOrCreateTournament(tournamentId);
-  const snapshot = buildTournamentJsonSnapshot(tournamentId);
-  const pressBulletin = t.latestPressResult ?? buildAndSavePressResult(tournamentId);
+  const [snapshot, pressBulletin, liveData] = await Promise.all([
+    buildTournamentSnapshotAsync(tournamentId),
+    buildAndSavePressResultAsync(tournamentId),
+    listMatchesAndTiesAsync(tournamentId),
+  ]);
 
-  // Build Excel workbook mirroring legacy workbook tabs
   const wb = XLSX.utils.book_new();
-
-  const entriesRows = t.entries.map((e) => ({
-    "Entry ID": e.entryCode,
-    "Player Name": e.playerName,
-    Event: e.categoryName,
-    "Club / School": e.clubCanonical,
+  const snapEntries = (snapshot as { entries?: Array<Record<string, unknown>> }).entries ?? [];
+  const entriesRows = snapEntries.map((e) => ({
+    "Entry ID": e.entryCode ?? "",
+    "Player Name": e.playerName ?? "",
+    Event: e.categoryName ?? "",
+    "Club / School": e.clubCanonical ?? "",
     Seed: e.seed ?? "",
-    "Phone / WhatsApp": e.phone,
-    "Paid Status": e.paidStatus,
-    "Entry Status": e.entryStatus,
+    "Phone / WhatsApp": e.phone ?? "",
+    "Paid Status": e.paidStatus ?? "",
+    "Entry Status": e.entryStatus ?? "",
     DOB: e.dobIso ?? "",
-    "Fee (INR)": e.feeInr,
-    "Tx Refs": e.transactions.map((tx) => tx.referenceCode).join(" | "),
-    Warnings: e.warnings.map((w) => w.code).join(", "),
+    "Fee (INR)": e.feeInr ?? 0,
+    "Tx Refs": Array.isArray(e.txRefs) ? e.txRefs.join(" | ") : "",
+    Warnings: Array.isArray(e.warnings)
+      ? e.warnings
+          .map((w) => (typeof w === "string" ? w : ((w as { code?: string })?.code ?? "")))
+          .join(", ")
+      : "",
   }));
   XLSX.utils.book_append_sheet(
     wb,
@@ -42,7 +47,7 @@ export async function buildTournamentArchiveZip(tournamentId: string): Promise<U
     "Entries",
   );
 
-  const scheduleRows = [...t.matches.values()].map((m) => ({
+  const scheduleRows = liveData.matches.map((m) => ({
     "Match ID": m.id,
     Category: m.categoryName,
     Stage: m.stage,
@@ -64,14 +69,14 @@ export async function buildTournamentArchiveZip(tournamentId: string): Promise<U
     "Schedule",
   );
 
-  const teamRows = t.teams.map((tm) => ({
-    "Team ID": tm.id,
-    Name: tm.name,
-    Category: tm.category,
-    "Unit/State": tm.clubCanonical,
+  const snapTeams = (snapshot as { teams?: Array<Record<string, unknown>> }).teams ?? [];
+  const teamRows = snapTeams.map((tm) => ({
+    "Team ID": tm.teamCode ?? tm.id ?? "",
+    Name: tm.name ?? "",
+    Category: tm.category ?? "",
+    "Unit/State": tm.clubCanonical ?? "",
     Seed: tm.seed ?? "",
     "Lineup Status": tm.eligibilityStatus ?? "PENDING",
-    Players: tm.players.map((p) => `${p.name}${p.isReserve ? " (R)" : ""}`).join(", "),
   }));
   XLSX.utils.book_append_sheet(
     wb,
@@ -79,7 +84,7 @@ export async function buildTournamentArchiveZip(tournamentId: string): Promise<U
     "TeamRosters",
   );
 
-  const rubberRows = [...t.teamTies.values()].flatMap((tie) =>
+  const rubberRows = liveData.teamTies.flatMap((tie) =>
     tie.rubbers.map((rb) => ({
       "Tie ID": tie.tieId,
       Category: tie.category,
@@ -116,14 +121,14 @@ export async function buildTournamentArchiveZip(tournamentId: string): Promise<U
     "PressResult",
   );
 
-  const auditRows = t.auditLogs.map((a) => ({
-    ID: a.id,
-    Time: a.createdAt,
-    Actor: `${a.actorId} (${a.actorRole})`,
-    Action: a.action,
+  const snapAudits = (snapshot as { auditLogs?: Array<Record<string, unknown>> }).auditLogs ?? [];
+  const auditRows = snapAudits.map((a) => ({
+    ID: a.id ?? "",
+    Action: a.action ?? "",
     Match: a.matchId ?? "",
-    Rubber: a.rubberId ?? "",
+    MutationID: a.clientMutationId ?? "",
     Reason: a.reason ?? "",
+    CreatedAt: a.createdAt ?? "",
   }));
   XLSX.utils.book_append_sheet(
     wb,
@@ -131,22 +136,24 @@ export async function buildTournamentArchiveZip(tournamentId: string): Promise<U
     "AuditLog",
   );
 
-  const xlsxBuf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
-  const scoresPdf = await generateScoreSheetsPdf(
-    t.name,
-    t.mode,
-    [...t.matches.values()],
-    [...t.teamTies.values()],
+  const xlsxBytes = new Uint8Array(
+    XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer,
   );
-  const pressPdf = await generatePressResultPdf(pressBulletin);
 
-  return zipSync(
-    {
-      "tournament.json": strToU8(JSON.stringify(snapshot, null, 2)),
-      "tournament.xlsx": new Uint8Array(xlsxBuf),
-      "scoresheets.pdf": scoresPdf,
-      "press-result.pdf": pressPdf,
-    },
-    { level: 6 },
-  );
+  const [scoreSheetsPdf, pressPdf] = await Promise.all([
+    generateScoreSheetsPdf(
+      liveData.tournament.name,
+      liveData.tournament.mode,
+      liveData.matches,
+      liveData.teamTies,
+    ),
+    generatePressResultPdf(pressBulletin),
+  ]);
+
+  return zipSync({
+    "tournament.json": strToU8(JSON.stringify(snapshot, null, 2)),
+    "tournament.xlsx": xlsxBytes,
+    "scoresheets.pdf": scoreSheetsPdf,
+    "press-result.pdf": pressPdf,
+  });
 }

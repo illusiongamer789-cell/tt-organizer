@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { manageTieLineup } from "@/lib/tournament-store";
+import { manageTieLineupAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -33,10 +33,13 @@ export async function POST(
       );
     }
 
-    const tId = body.tournamentId ?? "bdttc-2026";
+    if (!body.tournamentId) {
+      return Response.json({ error: "Missing tournamentId." }, { status: 400 });
+    }
+    const tId = body.tournamentId;
     if (actionType === "LOCK") {
       return Response.json(
-        manageTieLineup(tId, tieId, { type: "LOCK", reason: "MANUAL_LOCK" }),
+        await manageTieLineupAsync(tId, tieId, { type: "LOCK", reason: "MANUAL_LOCK" }),
       );
     }
     if (actionType === "SUB") {
@@ -44,7 +47,7 @@ export async function POST(
         return Response.json({ error: "Missing side, slotKey, inPlayerId, or reason." }, { status: 400 });
       }
       return Response.json(
-        manageTieLineup(tId, tieId, {
+        await manageTieLineupAsync(tId, tieId, {
           type: "SUB",
           side: body.side,
           slotKey: body.slotKey,
@@ -60,16 +63,17 @@ export async function POST(
       return Response.json({ error: "Missing side or assignments." }, { status: 400 });
     }
     return Response.json(
-      manageTieLineup(tId, tieId, {
+      await manageTieLineupAsync(tId, tieId, {
         type: "SUBMIT",
         side: body.side,
         assignments: body.assignments,
       }),
     );
   } catch (err) {
+    const status = (err as { status?: number })?.status ?? 400;
     return Response.json(
       { error: err instanceof Error ? err.message : "Lineup operation failed." },
-      { status: 400 },
+      { status },
     );
   }
 }

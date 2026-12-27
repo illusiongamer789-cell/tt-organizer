@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { registerPublicPlayer } from "@/lib/tournament-store";
+import { registerPublicPlayerAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -19,12 +19,13 @@ export async function POST(
       partnerName?: string;
       partnerPhone?: string;
     };
-    const result = registerPublicPlayer(id, body);
+    const result = await registerPublicPlayerAsync(id, body);
     return Response.json(result, { status: 201 });
   } catch (err) {
+    const status = (err as { status?: number })?.status ?? 400;
     return Response.json(
       { error: err instanceof Error ? err.message : "Registration failed." },
-      { status: 400 },
+      { status },
     );
   }
 }

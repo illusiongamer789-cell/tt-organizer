@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { generateDrawForCategory } from "@/lib/tournament-store";
+import { generateDrawForCategoryAsync } from "@/lib/tournament-store";
 
 export async function POST(
   request: NextRequest,
@@ -16,12 +16,16 @@ export async function POST(
       qualifiersPerGroup?: number;
       playThirdPlace?: boolean;
     };
-    const res = generateDrawForCategory(body.tournamentId ?? "bdttc-2026", categoryId, body);
+    if (!body.tournamentId) {
+      return Response.json({ error: "Missing tournamentId." }, { status: 400 });
+    }
+    const res = await generateDrawForCategoryAsync(body.tournamentId, categoryId, body);
     return Response.json(res);
   } catch (err) {
+    const status = (err as { status?: number })?.status ?? 400;
     return Response.json(
       { error: err instanceof Error ? err.message : "Draw generation failed." },
-      { status: 400 },
+      { status },
     );
   }
 }
