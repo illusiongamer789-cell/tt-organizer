@@ -544,10 +544,11 @@ export function ImporterWizard({
     : 0;
   const hasRankColumnMapped =
     columnMapping.seed !== null && columnMapping.seed !== undefined && columnMapping.seed >= 0;
+  const normalizedFileName = (file?.name ?? "").replace(/[_\-.]+/g, " ");
   const looksLikeEntriesFile = Boolean(
-    file &&
-      /\b(entri|entry|entries|registr|roster|player[\s_-]*list|forms?)\b/i.test(file.name) &&
-      !/\b(rank|ranking|seed|seeding|merit|points)\b/i.test(file.name),
+    normalizedFileName &&
+      /\b(entri|entry|entries|registr\w*|rosters?|player\s*list|forms?)\b/i.test(normalizedFileName) &&
+      !/\b(rank|ranking|seed|seeding|merit|points)\b/i.test(normalizedFileName),
   );
   const rankingHasNoSeeds = kind === "ranking" && Boolean(preview) && totalSeedCandidates === 0;
   const rankingApplyDisabled =

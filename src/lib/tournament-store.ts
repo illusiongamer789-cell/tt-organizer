@@ -2004,6 +2004,7 @@ export async function runImportPreviewWithDiffAsync(
   kind: ImportKind,
   buffer: Buffer,
   options?: {
+    sourceFileName?: string;
     sheetName?: string;
     headerRowIndex?: number;
     columnMapping?: Record<string, number | null>;
@@ -2039,6 +2040,7 @@ export async function runImportPreviewWithDiffAsync(
     });
   } else if (kind === "ranking") {
     preview = previewRankingImport(buffer, {
+      sourceFileName: options?.sourceFileName,
       sheetName: options?.sheetName,
       headerRowIndex: options?.headerRowIndex,
       columnMapping: options?.columnMapping,
@@ -2071,6 +2073,7 @@ export async function commitImportBatchAsync(
     actorId: string;
     actorRole: UserRole;
     clientMutationId: string;
+    sourceFileName?: string;
     sheetName?: string;
     headerRowIndex?: number;
     columnMapping?: Record<string, number | null>;
@@ -2170,6 +2173,7 @@ export async function commitImportBatchAsync(
           }));
 
     const p = previewRankingImport(buffer, {
+      sourceFileName: meta.sourceFileName,
       sheetName: meta.sheetName,
       headerRowIndex: meta.headerRowIndex,
       columnMapping: meta.columnMapping,

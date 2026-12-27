@@ -18,6 +18,7 @@ function parseColumnMapping(raw: unknown): Record<string, number | null> | undef
 async function extractCommitUpload(request: NextRequest): Promise<{
   kind: ImportKind;
   buffer: Buffer;
+  sourceFileName?: string;
   sheetName?: string;
   headerRowIndex?: number;
   columnMapping?: Record<string, number | null>;
@@ -41,6 +42,7 @@ async function extractCommitUpload(request: NextRequest): Promise<{
     return {
       kind,
       buffer,
+      sourceFileName: file.name || undefined,
       sheetName: form.get("sheetName") ? String(form.get("sheetName")) : undefined,
       headerRowIndex: Number.isFinite(hdrNum) && hdrNum >= 0 ? Math.floor(hdrNum) : undefined,
       columnMapping: parseColumnMapping(form.get("columnMapping")),
@@ -57,6 +59,7 @@ async function extractCommitUpload(request: NextRequest): Promise<{
   const body = (await request.json()) as {
     kind: ImportKind;
     base64Data: string;
+    fileName?: string;
     sheetName?: string;
     headerRowIndex?: number;
     columnMapping?: Record<string, number | null>;
@@ -71,6 +74,7 @@ async function extractCommitUpload(request: NextRequest): Promise<{
   return {
     kind: body.kind,
     buffer: Buffer.from(body.base64Data, "base64"),
+    sourceFileName: body.fileName,
     sheetName: body.sheetName,
     headerRowIndex: body.headerRowIndex,
     columnMapping: parseColumnMapping(body.columnMapping),
@@ -107,6 +111,7 @@ export async function POST(
       actorId: auth.session.userId,
       actorRole: auth.session.role,
       clientMutationId,
+      sourceFileName: upload.sourceFileName,
       sheetName: upload.sheetName,
       headerRowIndex: upload.headerRowIndex,
       columnMapping: upload.columnMapping,

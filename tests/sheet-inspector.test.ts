@@ -195,4 +195,96 @@ describe("Multi-Step Intake Pipeline: Multi-Sheet, Alias Mapping, Diff & Error C
     const parsed = previewEntriesImport(tpl.buffer);
     expect(parsed.entries.length).toBe(3);
   });
+
+  it("parses flat 32-row seeding sheets without section headers, with snake_case headers and formatted ranks", () => {
+    const firstNames = [
+      "Aarav", "Vivaan", "Aditya", "Vihaan", "Arjun", "Reyansh", "Krishna", "Ishaan",
+      "Shaurya", "Atharv", "Advik", "Pranav", "Kabir", "Dhruv", "Ritvik", "Darsh",
+      "Kian", "Rudra", "Yash", "Samar", "Rohan", "Nikhil", "Siddharth", "Tanmay",
+      "Karan", "Dev", "Om", "Jay", "Manav", "Harsh", "Varun", "Kunal",
+    ];
+    const lastNames = [
+      "Patel", "Shah", "Desai", "Mehta", "Joshi", "Trivedi", "Pandya", "Bhatt",
+      "Parikh", "Dave", "Rathod", "Solanki", "Kulkarni", "Nair", "Iyer", "Menon",
+    ];
+    const fullName = (i: number) => `${firstNames[i]!} ${lastNames[i % lastNames.length]!}`;
+
+    const existing = Array.from({ length: 20 }, (_, i) => ({
+      id: `MS-${i + 1}`,
+      playerName: fullName(i),
+      categoryName: "Men's Open Singles",
+      clubCanonical: "TTAB",
+    }));
+
+    // 1) No Category column, snake_case headers, formatted ranks ("#1", "Seed 2", "3rd", "Pos 4", "S5")
+    const formatSeed = (n: number) =>
+      n === 1 ? "#1" : n === 2 ? "Seed 2" : n === 3 ? "3rd" : n === 4 ? "Pos 4" : n === 5 ? "S5" : n;
+
+    const wb1 = XLSX.utils.book_new();
+    const ws1 = XLSX.utils.json_to_sheet(
+      Array.from({ length: 32 }, (_, i) => ({
+        seed_no: formatSeed(i + 1),
+        player_name: fullName(i),
+        club: "TTAB",
+      })),
+    );
+    XLSX.utils.book_append_sheet(wb1, ws1, "Sheet1");
+    const buf1 = XLSX.write(wb1, { type: "buffer", bookType: "xlsx" }) as Buffer;
+
+    const p1 = previewRankingImport(buf1, {
+      sourceFileName: "Dummy_Mens_Singles_Seeding_32.xlsx",
+      existingEntries: existing,
+    });
+    expect(p1.totalRowsImported).toBe(32);
+    expect(p1.rows.filter((r) => r.rank !== null && r.rank > 0)).toHaveLength(32);
+    expect(p1.exactMatchesCount).toBe(20);
+    expect(p1.unmatchedCount).toBe(12);
+    expect(p1.rows[0]?.rank).toBe(1);
+    expect(p1.rows[1]?.rank).toBe(2);
+    expect(p1.rows[2]?.rank).toBe(3);
+    expect(p1.rows[3]?.rank).toBe(4);
+    expect(p1.rows[4]?.rank).toBe(5);
+    expect(p1.rows[0]?.categoryName).toBe("Men's Open Singles");
+
+    // 2) Flat sheet with "Event" column using vertical merged cell + "pos" header
+    const wb2 = XLSX.utils.book_new();
+    const aoa2: unknown[][] = [
+      ["Event", "pos", "Name"],
+      ...Array.from({ length: 32 }, (_, i) => [i === 0 ? "Men's Singles" : "", i + 1, fullName(i)]),
+    ];
+    const ws2 = XLSX.utils.aoa_to_sheet(aoa2);
+    ws2["!merges"] = [{ s: { r: 1, c: 0 }, e: { r: 32, c: 0 } }];
+    XLSX.utils.book_append_sheet(wb2, ws2, "Ranking");
+    const buf2 = XLSX.write(wb2, { type: "buffer", bookType: "xlsx" }) as Buffer;
+
+    const p2 = previewRankingImport(buf2, { existingEntries: existing });
+    expect(p2.totalRowsImported).toBe(32);
+    expect(p2.rows.filter((r) => r.rank !== null && r.rank > 0)).toHaveLength(32);
+    expect(p2.exactMatchesCount).toBe(20);
+    expect(p2.unmatchedCount).toBe(12);
+    expect(p2.rows[31]?.categoryName).toBe("Men's Open Singles");
+
+    // 3) sr_no-only seeding sheet fallback when filename clearly indicates seeding
+    const wb3 = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb3,
+      XLSX.utils.json_to_sheet(
+        Array.from({ length: 32 }, (_, i) => ({
+          sr_no: i + 1,
+          player: fullName(i),
+        })),
+      ),
+      "Sheet1",
+    );
+    const buf3 = XLSX.write(wb3, { type: "buffer", bookType: "xlsx" }) as Buffer;
+    const p3 = previewRankingImport(buf3, {
+      sourceFileName: "Dummy_Mens_Singles_Seeding_32.xlsx",
+      existingEntries: existing,
+    });
+    expect(p3.totalRowsImported).toBe(32);
+    expect(p3.rows.filter((r) => r.rank !== null && r.rank > 0)).toHaveLength(32);
+    expect(p3.warnings.some((w) => w.code === "SR_NO_USED_AS_SEED")).toBe(true);
+    expect(autoMapHeaders(["seed_no", "player_name", "pos"], "ranking").mapping.seed).toBe(0);
+    expect(autoMapHeaders(["pos", "player_name"], "ranking").mapping.seed).toBe(0);
+  });
 });

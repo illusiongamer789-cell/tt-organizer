@@ -2,6 +2,7 @@ import * as XLSX from "xlsx";
 import { normalizeName, normalizeWhitespace } from "./normalize";
 import {
   IMPORT_FIELD_DEFS,
+  normalizeHeaderForMatch,
   type ColumnMapping,
   type IntakeKind,
 } from "./import-fields";
@@ -15,6 +16,7 @@ import type { TeamRostersImportPreview } from "./team-rosters-importer";
 export {
   IMPORT_FIELD_DEFS,
   buildErrorRowsCsv,
+  normalizeHeaderForMatch,
   type ColumnMapping,
   type DiagnosticExportRow,
   type FieldDef,
@@ -28,12 +30,13 @@ export function autoMapHeaders(
   const defs = IMPORT_FIELD_DEFS[kind];
   const mapping: ColumnMapping = {};
   const usedCols = new Set<number>();
+  const normHeaders = headers.map((h) => normalizeHeaderForMatch(h));
   let matchedCount = 0;
 
   for (const def of defs) {
     let found: number | null = null;
     for (const pattern of def.aliases) {
-      const idx = headers.findIndex(
+      const idx = normHeaders.findIndex(
         (h, i) => !usedCols.has(i) && h.length > 0 && pattern.test(h),
       );
       if (idx >= 0) {
@@ -69,18 +72,22 @@ function detectHeaderRowIndex(rows: unknown[][], kindHint?: IntakeKind): number 
   const maxScan = Math.min(12, rows.length);
 
   for (let i = 0; i < maxScan; i++) {
-    const cells = (rows[i] ?? []).map((c) => normalizeWhitespace(c));
+    const cells = (rows[i] ?? []).map((c) => normalizeHeaderForMatch(normalizeWhitespace(c)));
     const nonEmpty = cells.filter(Boolean);
     if (nonEmpty.length < 2) continue;
 
     const joined = nonEmpty.join(" ");
     let score = nonEmpty.length * 0.5;
-    if (/players?\s*name|full\s*name|\bathlete\b|^name\b/i.test(joined)) score += 6;
-    if (/event|category|age\s*group|singles|doubles/i.test(joined)) score += 5;
-    if (/ranking|rank|seed/i.test(joined)) score += 4;
-    if (/club|academy|district|state|unit|school/i.test(joined)) score += 3;
-    if (/phone|mobile|whatsapp|dob|birth|fee|utr/i.test(joined)) score += 3;
-    if (kindHint === "ranking" && /players?\s*name/i.test(joined) && /rank/i.test(joined)) {
+    if (/\b(players?\s*name|full\s*name|athlete|competitor|participant|name|player)\b/i.test(joined)) score += 6;
+    if (/\b(event|category|age\s*group|singles|doubles)\b/i.test(joined)) score += 5;
+    if (/\b(ranking|rank|seed|seeding|pos|position)\b/i.test(joined)) score += 4;
+    if (/\b(club|academy|district|state|unit|school)\b/i.test(joined)) score += 3;
+    if (/\b(phone|mobile|whatsapp|dob|birth|fee|utr)\b/i.test(joined)) score += 3;
+    if (
+      kindHint === "ranking" &&
+      /\b(players?\s*name|full\s*name|athlete|name|player)\b/i.test(joined) &&
+      /\b(ranking|rank|seed|seeding|pos|position)\b/i.test(joined)
+    ) {
       score += 8;
     }
     if (kindHint === "team_rosters" && /team/i.test(joined) && /player\s*1/i.test(joined)) {
@@ -101,7 +108,7 @@ function detectLayout(
   rows: unknown[][],
   headerRowIndex: number,
 ): { layout: SheetInspection["detectedLayout"]; kind: IntakeKind } {
-  const joinedHdr = headers.join(" | ");
+  const joinedHdr = headers.map((h) => normalizeHeaderForMatch(h)).join(" | ");
   const hasDesc = /events?\s+description/i.test(joinedHdr);
   const eventCols = headers.filter(
     (h) => /(singles|doubles|only registration)/i.test(h) && !/partner/i.test(h),
@@ -112,7 +119,10 @@ function detectLayout(
   if (/team\s*name|team\s*id/i.test(joinedHdr) && /player\s*1/i.test(joinedHdr)) {
     return { layout: "TEAM_ROSTERS", kind: "team_rosters" };
   }
-  if (/final\s*rank/i.test(joinedHdr) || (/rank/i.test(sheetName) && /players?\s*name/i.test(joinedHdr))) {
+  if (
+    /final\s*rank/i.test(joinedHdr) ||
+    (/(rank|seed|seeding)/i.test(sheetName) && /\b(players?\s*name|full\s*name|athlete|name|player)\b/i.test(joinedHdr))
+  ) {
     const sample = rows.slice(headerRowIndex + 1, headerRowIndex + 15);
     const hasSectionHeader = sample.some((r) =>
       r.some((c) => /^(men'?s|women'?s|jr\.?|sub\s*jr\.?|cadet|hopes)/i.test(normalizeWhitespace(c))),

@@ -18,6 +18,7 @@ function parseColumnMapping(raw: unknown): Record<string, number | null> | undef
 async function extractUpload(request: NextRequest): Promise<{
   kind: ImportKind;
   buffer: Buffer;
+  sourceFileName?: string;
   sheetName?: string;
   headerRowIndex?: number;
   columnMapping?: Record<string, number | null>;
@@ -39,6 +40,7 @@ async function extractUpload(request: NextRequest): Promise<{
     return {
       kind,
       buffer,
+      sourceFileName: file.name || undefined,
       sheetName: form.get("sheetName") ? String(form.get("sheetName")) : undefined,
       headerRowIndex: Number.isFinite(hdrNum) && hdrNum >= 0 ? Math.floor(hdrNum) : undefined,
       columnMapping: parseColumnMapping(form.get("columnMapping")),
@@ -51,6 +53,7 @@ async function extractUpload(request: NextRequest): Promise<{
   const body = (await request.json()) as {
     kind: ImportKind;
     base64Data: string;
+    fileName?: string;
     sheetName?: string;
     headerRowIndex?: number;
     columnMapping?: Record<string, number | null>;
@@ -62,6 +65,7 @@ async function extractUpload(request: NextRequest): Promise<{
   return {
     kind: body.kind ?? "entries",
     buffer: Buffer.from(body.base64Data, "base64"),
+    sourceFileName: body.fileName,
     sheetName: body.sheetName,
     headerRowIndex: body.headerRowIndex,
     columnMapping: parseColumnMapping(body.columnMapping),
@@ -92,6 +96,7 @@ export async function POST(
       upload.kind,
       upload.buffer,
       {
+        sourceFileName: upload.sourceFileName,
         sheetName: upload.sheetName,
         headerRowIndex: upload.headerRowIndex,
         columnMapping: upload.columnMapping,

@@ -1,5 +1,6 @@
 import * as XLSX from "xlsx";
 import type { EligibilityWarning } from "../db/schema";
+import { normalizeHeaderForMatch } from "./import-fields";
 import {
   nameSimilarity,
   normalizeEventLabel,
@@ -60,6 +61,7 @@ export interface RankingImportPreview {
 
 export interface RankingImportOptions {
   sheetName?: string;
+  sourceFileName?: string;
   existingEntries?: ExistingEntryCandidate[];
   /** Minimum similarity score [0..1] to propose a fuzzy match. Default: 0.78 */
   fuzzyThreshold?: number;
@@ -82,10 +84,98 @@ function parsePointCell(val: unknown): number | "NP" | null {
 }
 
 /**
+ * Parses positive rank/seed values across common formats:
+ * "1", 1, "#1", "Seed 1", "S1", "S-3", "Rank 2", "Pos 4", "2nd", "16T".
+ */
+export function parseRankValue(val: unknown): number | null {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val >= 1 ? Math.floor(val) : null;
+  }
+  const txt = normalizeWhitespace(val);
+  if (!txt) return null;
+  if (/^(?:np|n\/p|abs|na|n\/a|unseeded|none|-+)$/i.test(txt)) return null;
+
+  const direct = txt.match(/^\d{1,4}$/);
+  if (direct) {
+    const n = Number(direct[0]);
+    return n >= 1 ? n : null;
+  }
+
+  const formatted = txt.match(
+    /^(?:#|seed(?:ed)?|rank(?:ing)?|pos(?:ition)?|no\.?|sr\.?\s*no\.?|s)?[\s.#:\-]*(\d{1,4})(?:st|nd|rd|th|t)?$/i,
+  );
+  if (formatted) {
+    const n = Number(formatted[1]);
+    return n >= 1 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Forward-fills merged cell ranges so merged category/section labels
+ * are readable on every row they span.
+ */
+function expandMergedCells(sheet: XLSX.WorkSheet, rawRows: unknown[][]): void {
+  const merges = sheet["!merges"];
+  if (!Array.isArray(merges) || merges.length === 0) return;
+
+  for (const merge of merges) {
+    const originVal = rawRows[merge.s.r]?.[merge.s.c];
+    if (originVal === undefined || originVal === null || originVal === "") continue;
+    for (let r = merge.s.r; r <= merge.e.r; r++) {
+      if (!rawRows[r]) continue;
+      // Only propagate vertical merges within the same column (avoid overwriting headers across rows)
+      if (merge.s.c === merge.e.c) {
+        for (let c = merge.s.c; c <= merge.e.c; c++) {
+          if (rawRows[r]![c] === "" || rawRows[r]![c] === undefined || rawRows[r]![c] === null) {
+            rawRows[r]![c] = originVal;
+          }
+        }
+      }
+    }
+  }
+}
+
+function inferCategoryFromHint(rawHint: string | undefined): string {
+  if (!rawHint) return "";
+  const cleaned = rawHint
+    .replace(/\.(xlsx|xls|csv)$/i, "")
+    .replace(/[_\-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+
+  // Check explicit category patterns inside sheet names / filenames
+  if (/women'?s?\s+doubles/i.test(cleaned)) return "Women's Doubles";
+  if (/men'?s?\s+doubles/i.test(cleaned)) return "Men's Doubles";
+  if (/mix(?:ed)?\s+doubles/i.test(cleaned)) return "Mixed Doubles";
+  if (/women'?s?\s+(?:open\s+)?singles/i.test(cleaned)) return "Women's Open Singles";
+  if (/men'?s?\s+(?:open\s+)?singles/i.test(cleaned)) return "Men's Open Singles";
+  if (/\bu\s*9\s*boys\b|\bboys\s*u\s*9\b/i.test(cleaned)) return "Hopes Boys Singles (U9)";
+  if (/\bu\s*9\s*girls\b|\bgirls\s*u\s*9\b/i.test(cleaned)) return "Hopes Girls Singles (U9)";
+  if (/\bu\s*11\s*boys\b|\bboys\s*u\s*11\b/i.test(cleaned)) return "U-11 Boys Singles";
+  if (/\bu\s*11\s*girls\b|\bgirls\s*u\s*11\b/i.test(cleaned)) return "U-11 Girls Singles";
+  if (/\bu\s*13\s*boys\b|\bboys\s*u\s*13\b/i.test(cleaned)) return "U-13 Boys Singles";
+  if (/\bu\s*13\s*girls\b|\bgirls\s*u\s*13\b/i.test(cleaned)) return "U-13 Girls Singles";
+  if (/\bu\s*15\s*boys\b|\bboys\s*u\s*15\b/i.test(cleaned)) return "U-15 Boys Singles";
+  if (/\bu\s*15\s*girls\b|\bgirls\s*u\s*15\b/i.test(cleaned)) return "U-15 Girls Singles";
+  if (/\bu\s*17\s*boys\b|\bboys\s*u\s*17\b/i.test(cleaned)) return "U-17 Boys Singles";
+  if (/\bu\s*17\s*girls\b|\bgirls\s*u\s*17\b/i.test(cleaned)) return "U-17 Girls Singles";
+  if (/\bu\s*19\s*boys\b|\bboys\s*u\s*19\b/i.test(cleaned)) return "U-19 Boys Singles";
+  if (/\bu\s*19\s*girls\b|\bgirls\s*u\s*19\b/i.test(cleaned)) return "U-19 Girls Singles";
+  if (/\b(?:ms|mens\s*open)\b/i.test(cleaned)) return "Men's Open Singles";
+  if (/\b(?:ws|womens\s*open)\b/i.test(cleaned)) return "Women's Open Singles";
+
+  const normalized = normalizeEventLabel(cleaned);
+  return normalized.toLowerCase() !== cleaned.toLowerCase() ? normalized : "";
+}
+
+/**
  * Parses TTAB section-header ranking sheets AND flat ranking/seeding sheets safely:
  * - Tracks category strictly from section headers in col D (ignoring corrupted col B EVENT codes)
- * - Falls back cleanly to mapped Category column or defaultCategory for flat seeding files
- * - Records col B vs section-header mismatches as warnings
+ * - Expands vertical merged cells and handles snake_case/formatted headers & ranks ("#1", "Seed 2", "3rd")
+ * - Falls back cleanly across Event/Category col, defaultCategory, sheetName, fileName, or sole tournament category
+ * - Never silently drops valid seeding rows just because a section header is missing
  * - Handles "NP" cells, tied Final Rankings, missing DOBs
  * - Runs fuzzy name matching preview against existing entries
  */
@@ -109,17 +199,22 @@ export function previewRankingImport(
     raw: true,
     defval: "",
   });
+  expandMergedCells(sheet, rawRows);
 
-  // Locate header row containing PLAYERS NAME / Final Ranking (or explicit override)
+  // Locate header row containing player name + rank/seed/pos (or explicit override)
   let hdrRowIdx =
     typeof options.headerRowIndex === "number" && options.headerRowIndex >= 0
       ? options.headerRowIndex
       : -1;
   if (hdrRowIdx === -1) {
     for (let i = 0; i < Math.min(15, rawRows.length); i++) {
-      const joined = (rawRows[i] ?? []).map((c) => normalizeWhitespace(c)).join(" ");
+      const normCells = (rawRows[i] ?? []).map((c) =>
+        normalizeHeaderForMatch(normalizeWhitespace(c)),
+      );
+      const joined = normCells.join(" ");
       if (
-        (/players?\s*name|\bathlete\b|^name\b/i.test(joined) && /rank|seed/i.test(joined))
+        /\b(players?\s*name|full\s*name|athlete|competitor|participant|name|player)\b/i.test(joined) &&
+        /\b(ranking|rank|seed|seeding|pos|position|sr\.?\s*no\.?)\b/i.test(joined)
       ) {
         hdrRowIdx = i;
         break;
@@ -129,6 +224,7 @@ export function previewRankingImport(
   if (hdrRowIdx === -1) hdrRowIdx = 0;
 
   const hdr = (rawRows[hdrRowIdx] ?? []).map((c) => normalizeWhitespace(c));
+  const normHdr = hdr.map((h) => normalizeHeaderForMatch(h));
   const mapCol = (key: string, fallback: number): number => {
     const ov = options.columnMapping?.[key];
     if (typeof ov === "number" && ov >= 0) return ov;
@@ -138,24 +234,78 @@ export function previewRankingImport(
 
   const eventCol = mapCol(
     "category",
-    hdr.findIndex((h) => /^event$/i.test(h) || /\bcategory\b/i.test(h) || /age\s*group/i.test(h)),
+    normHdr.findIndex((h) =>
+      /\b(event|category|age\s*group|division|discipline)\b/i.test(h),
+    ),
   );
-  const srCol = mapCol("srNo", hdr.findIndex((h) => /sr\.?\s*no/i.test(h)));
+  const srCol = mapCol(
+    "srNo",
+    normHdr.findIndex((h) => /^sr\.?\s*no\.?$/i.test(h) || /serial/i.test(h) || /^sl\.?(?:\s*no\.?)?$/i.test(h)),
+  );
   const nameCol = mapCol(
     "playerName",
-    hdr.findIndex((h) => /players?\s*name|full\s*name|\bathlete\b|^name$/i.test(h)),
+    normHdr.findIndex((h) =>
+      /\b(players?\s*name|full\s*name|athlete|competitor|participant)\b/i.test(h) ||
+      /^name$/i.test(h) ||
+      /^player$/i.test(h),
+    ),
   );
-  const dobCol = mapCol("dob", hdr.findIndex((h) => /birth|\bd\.?o\.?b\b|\by\.?o\.?b\b/i.test(h)));
-  const totalCol = mapCol("totalPoints", hdr.findIndex((h) => /total\s*points|\bpoints?\b|\bpts\b/i.test(h)));
-  const rankCol = mapCol("seed", hdr.findIndex((h) => /final\s*ranking|\branking\b|\brank\b|\bseed\b/i.test(h)));
+  const dobCol = mapCol(
+    "dob",
+    normHdr.findIndex((h) => /\b(birth|d\.?o\.?b\.?|y\.?o\.?b\.?)\b/i.test(h)),
+  );
+  const totalCol = mapCol(
+    "totalPoints",
+    normHdr.findIndex((h) => /total\s*points|\bpoints?\b|\bpts\b/i.test(h)),
+  );
+  let rankCol = mapCol(
+    "seed",
+    normHdr.findIndex((h) =>
+      /\b(final\s*rank(?:ing)?|state\s*rank(?:ing)?|ttfi\s*rank(?:ing)?|seed\s*(?:no|#|num|rank)?|rank\s*(?:no|#|num)?|ranking|seeding|pos(?:ition)?)\b/i.test(h),
+    ),
+  );
 
-  // Detect whether sheet uses section headers (legacy TTAB layout) vs flat rows with Category column
-  const isFlatCategoryCol =
-    eventCol >= 0 &&
-    !/^event$/i.test(hdr[eventCol] ?? "") &&
-    rawRows
-      .slice(hdrRowIdx + 1, hdrRowIdx + 15)
-      .every((r) => !SECTION_HEADER_PATTERN.test(normalizeWhitespace(r[nameCol >= 0 ? nameCol : 3])));
+  // Fallback to Sr. No. as seed rank ONLY if no dedicated Rank/Seed column exists AND
+  // the sheet/file name clearly indicates seeding/ranking.
+  const seedingContextText = `${sheetName} ${options.sourceFileName ?? ""}`.replace(
+    /[_\-.]+/g,
+    " ",
+  );
+  let usedSrNoAsSeedFallback = false;
+  if (
+    rankCol === -1 &&
+    options.columnMapping?.seed === undefined &&
+    srCol >= 0 &&
+    /\b(seed|seeding|rank|ranking)\b/i.test(seedingContextText)
+  ) {
+    rankCol = srCol;
+    usedSrNoAsSeedFallback = true;
+  }
+
+  // Detect directly whether the sheet actually contains legacy TTAB section headers
+  const hasSectionHeaders = rawRows.slice(hdrRowIdx + 1).some((r) => {
+    const cB = eventCol >= 0 ? normalizeWhitespace(r?.[eventCol]) : "";
+    const cD = normalizeWhitespace(r?.[nameCol >= 0 ? nameCol : 3]);
+    const rRaw = rankCol >= 0 ? normalizeWhitespace(r?.[rankCol]) : "";
+    return !cB && Boolean(cD) && !rRaw && SECTION_HEADER_PATTERN.test(cD);
+  });
+
+  // Flat sheets can use any Event/Category column directly (even if named "Event")
+  const isFlatCategoryCol = !hasSectionHeaders && eventCol >= 0;
+
+  // Resolve a fallback category for flat sheets that omit a Category/Event column
+  const uniqueExistingCats = [
+    ...new Set((options.existingEntries ?? []).map((e) => e.categoryName).filter(Boolean)),
+  ];
+  const inferredSheetCat = inferCategoryFromHint(sheetName);
+  const inferredFileCat = inferCategoryFromHint(options.sourceFileName);
+  const singleTournamentCat = uniqueExistingCats.length === 1 ? uniqueExistingCats[0]! : "";
+  const fallbackFlatCategory =
+    options.defaultCategory ||
+    inferredSheetCat ||
+    inferredFileCat ||
+    singleTournamentCat ||
+    "Unspecified Category";
 
   // Tournament points columns sit between DOB and TOTAL POINTS
   const ptsStart = dobCol >= 0 ? dobCol + 1 : 6;
@@ -167,6 +317,12 @@ export function previewRankingImport(
       const k = e.categoryName.toLowerCase();
       if (!existingByCat.has(k)) existingByCat.set(k, []);
       existingByCat.get(k)!.push(e);
+
+      const normK = normalizeEventLabel(e.categoryName).toLowerCase();
+      if (normK && normK !== k) {
+        if (!existingByCat.has(normK)) existingByCat.set(normK, []);
+        existingByCat.get(normK)!.push(e);
+      }
     }
   }
   const fuzzyThreshold = options.fuzzyThreshold ?? 0.78;
@@ -186,6 +342,15 @@ export function previewRankingImport(
     rows: [],
   };
 
+  if (usedSrNoAsSeedFallback) {
+    preview.warnings.push({
+      code: "SR_NO_USED_AS_SEED",
+      severity: "INFO",
+      field: "seed",
+      message: `No dedicated Rank/Seed column found; using "${hdr[srCol]}" column values as seed numbers.`,
+    });
+  }
+
   let currentSection: {
     row: number;
     header: string;
@@ -194,14 +359,34 @@ export function previewRankingImport(
     colBMismatchCount: number;
   } | null = null;
 
+  const ensureSection = (rowNum: number, catName: string) => {
+    const existing = preview.sectionsDetected.find(
+      (s) => s.categoryName.toLowerCase() === catName.toLowerCase(),
+    );
+    if (existing) {
+      currentSection = existing;
+      return;
+    }
+    const sec = {
+      row: rowNum,
+      header: catName,
+      categoryName: catName,
+      playerCount: 0,
+      colBMismatchCount: 0,
+    };
+    preview.sectionsDetected.push(sec);
+    currentSection = sec;
+  };
+
   for (let r = hdrRowIdx + 1; r < rawRows.length; r++) {
     const row = rawRows[r] ?? [];
     const colB = eventCol >= 0 ? normalizeWhitespace(row[eventCol]) : "";
     const colD = normalizeWhitespace(row[nameCol >= 0 ? nameCol : 3]);
-    const rankRaw = rankCol >= 0 ? normalizeWhitespace(row[rankCol]) : "";
+    const rankRaw = rankCol >= 0 ? row[rankCol] : "";
+    const rankTxt = normalizeWhitespace(rankRaw);
 
     // Section header detection: col D matches known category heading and col B / rank are empty
-    if (!colB && colD && !rankRaw && SECTION_HEADER_PATTERN.test(colD)) {
+    if (hasSectionHeaders && !colB && colD && !rankTxt && SECTION_HEADER_PATTERN.test(colD)) {
       currentSection = {
         row: r + 1,
         header: colD,
@@ -216,47 +401,48 @@ export function previewRankingImport(
     // Skip blank template rows (no player name)
     if (!colD) continue;
 
-    // For flat seeding sheets (no section headers), derive category from Category column or defaultCategory
+    // For flat seeding sheets (no section headers), resolve category via row Event/Category col
+    // or fallback chain (defaultCategory -> sheetName -> sourceFileName -> sole tournament cat -> Unspecified Category).
     let activeCategoryName: string = currentSection?.categoryName ?? "";
     let isFlatRow = false;
-    if (isFlatCategoryCol || !currentSection) {
-      const flatCatRaw = isFlatCategoryCol ? colB : options.defaultCategory ?? "";
-      if (flatCatRaw) {
-        activeCategoryName = normalizeEventLabel(flatCatRaw, options.defaultCategory ?? "");
-        isFlatRow = true;
-        if (!preview.sectionsDetected.some((s) => s.categoryName.toLowerCase() === activeCategoryName.toLowerCase())) {
-          const sec: {
-            row: number;
-            header: string;
-            categoryName: string;
-            playerCount: number;
-            colBMismatchCount: number;
-          } = {
-            row: r + 1,
-            header: activeCategoryName,
-            categoryName: activeCategoryName,
-            playerCount: 0,
-            colBMismatchCount: 0,
-          };
-          preview.sectionsDetected.push(sec);
-          currentSection = sec;
-        } else {
-          currentSection =
-            preview.sectionsDetected.find(
-              (s) => s.categoryName.toLowerCase() === activeCategoryName.toLowerCase(),
-            ) ?? currentSection;
-        }
-      } else if (!currentSection) {
-        preview.warnings.push({
-          code: "RANKING_ROW_OUTSIDE_SECTION",
-          severity: "WARNING",
-          message: `Row ${r + 1} ("${colD}") appears before any section header.`,
-        });
-        continue;
-      }
+    if (!hasSectionHeaders || !currentSection) {
+      const flatCatRaw = isFlatCategoryCol ? colB : "";
+      activeCategoryName = flatCatRaw
+        ? normalizeEventLabel(flatCatRaw, fallbackFlatCategory)
+        : fallbackFlatCategory;
+      isFlatRow = true;
+      ensureSection(r + 1, activeCategoryName);
     }
 
     const rowWarnings: EligibilityWarning[] = [];
+
+    if (
+      !hasSectionHeaders &&
+      !colB &&
+      !options.defaultCategory &&
+      !inferredSheetCat &&
+      !inferredFileCat &&
+      singleTournamentCat &&
+      r === hdrRowIdx + 1
+    ) {
+      preview.warnings.push({
+        code: "CATEGORY_INFERRED_FROM_TOURNAMENT",
+        severity: "INFO",
+        field: "category",
+        message: `No category column found; matched against sole tournament category "${singleTournamentCat}".`,
+      });
+    } else if (
+      !hasSectionHeaders &&
+      activeCategoryName === "Unspecified Category" &&
+      r === hdrRowIdx + 1
+    ) {
+      preview.warnings.push({
+        code: "RANKING_CATEGORY_UNSPECIFIED",
+        severity: "WARNING",
+        field: "category",
+        message: `No category column or fallback category specified; rows are shown as unmatched until you pick a Fallback Category in Step 2.`,
+      });
+    }
 
     // Check whether corrupted col B disagrees with authoritative section header (legacy TTAB layout only)
     const mappedColB = colB ? normalizeEventLabel(colB) : "";
@@ -291,8 +477,7 @@ export function previewRankingImport(
 
     const totalRaw = totalCol >= 0 ? Number(row[totalCol]) : NaN;
     const totalPoints = Number.isFinite(totalRaw) ? totalRaw : numericSum;
-    const rankNum = rankCol >= 0 ? parseInt(rankRaw, 10) : NaN;
-    const rank = Number.isFinite(rankNum) && rankNum >= 1 ? rankNum : null;
+    const rank = rankCol >= 0 ? parseRankValue(rankRaw) : null;
 
     // Fuzzy matching against existing Entries in the same category
     let matchStatus: RankingRowPreview["matchStatus"] = "NOT_EVALUATED";
