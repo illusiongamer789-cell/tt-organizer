@@ -66,7 +66,7 @@ export interface RankingImportOptions {
 }
 
 const SECTION_HEADER_PATTERN =
-  /^(men'?s\s+singles|women'?s\s+singles|jr\.?\s*u-?\d+\s*(boys|girls)|sub\s*jr\.?\s*u-?\d+\s*(boys|girls)|cadet\s+u-?\d+\s*(boys|girls)|hopes\s+u-?\d+\s*(boys|girls)|men'?s\s+\d+\+|women'?s\s+\d+\+)/i;
+  /^(men'?s\s+(?:open\s+)?singles|women'?s\s+(?:open\s+)?singles|jr\.?\s*u-?\d+\s*(boys|girls)|sub\s*jr\.?\s*u-?\d+\s*(boys|girls)|cadet\s+u-?\d+\s*(boys|girls)|hopes\s+u-?\d+\s*(boys|girls)|men'?s\s+\d+\+|women'?s\s+\d+\+)/i;
 
 function parsePointCell(val: unknown): number | "NP" | null {
   if (val === null || val === undefined || val === "") return null;

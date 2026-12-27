@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { runImportPreview, type ImportKind } from "@/lib/tournament-store";
+import { runImportPreviewAsync, type ImportKind } from "@/lib/tournament-store";
 
 async function extractUpload(request: NextRequest): Promise<{
   kind: ImportKind;
@@ -60,7 +60,7 @@ export async function POST(
     if (!["entries", "ranking", "team_rosters"].includes(upload.kind)) {
       return Response.json({ error: "Invalid import kind." }, { status: 400 });
     }
-    const preview = runImportPreview(id, upload.kind, upload.buffer, {
+    const preview = await runImportPreviewAsync(id, upload.kind, upload.buffer, {
       referenceDate: upload.referenceDate,
       fuzzyThreshold: upload.fuzzyThreshold,
       defaultCategory: upload.defaultCategory,

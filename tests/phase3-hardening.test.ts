@@ -328,4 +328,87 @@ describe("Phase 3 Public Registration Eligibility & Live Courtboard SSE", () => 
       createTournamentAsync({ name: "Duplicate", slug: "nat-open-2027" }),
     ).rejects.toThrow(/already exists/i);
   });
+
+  it("merges ranking seeds onto existing entries without deleting them and lists categories with entry counts", async () => {
+    const XLSX = await import("xlsx");
+    const {
+      commitImportBatchAsync,
+      getOrCreateTournament,
+      getTournamentCategoriesAsync,
+      resetTournamentStore,
+    } = await import("../src/lib/tournament-store");
+
+    const slug = "merge-test-2027";
+    resetTournamentStore(slug);
+
+    // Build minimal flat entries workbook (2 players in Men's Open Singles)
+    const entriesWb = XLSX.utils.book_new();
+    const entriesWs = XLSX.utils.json_to_sheet([
+      {
+        "Entry ID": "ENT-1",
+        "Player Name": "Aarav Patel",
+        "Club / School": "Club A",
+        Phone: "9876543210",
+        Event: "Men's Open Singles",
+        "Paid Status": "VERIFIED",
+        Fee: 500,
+      },
+      {
+        "Entry ID": "ENT-2",
+        "Player Name": "Vivaan Shah",
+        "Club / School": "Club B",
+        Phone: "9876543211",
+        Event: "Men's Open Singles",
+        "Paid Status": "VERIFIED",
+        Fee: 500,
+      },
+    ]);
+    XLSX.utils.book_append_sheet(entriesWb, entriesWs, "Entries");
+    const entriesBuf = XLSX.write(entriesWb, { type: "buffer", bookType: "xlsx" }) as Buffer;
+
+    const eRes = await commitImportBatchAsync(slug, "entries", entriesBuf, {
+      actorId: "dir-1",
+      actorRole: "DIRECTOR",
+      clientMutationId: "merge-test-entries-1",
+    });
+    expect(eRes.committedCount).toBe(2);
+
+    // Now import a Ranking workbook containing only 1 of the 2 players
+    const rankWb = XLSX.utils.book_new();
+    const rankWs = XLSX.utils.aoa_to_sheet([
+      ["", "EVENT", "SR. NO", "PLAYERS NAME", "DATE OF BIRTH", "T1", "TOTAL POINTS", "FINAL RANKING"],
+      ["", "", "", "MEN'S OPEN SINGLES", "", "", "", ""],
+      ["", "MS", 1, "Aarav Patel", "2000-01-01", 400, 400, 1],
+    ]);
+    XLSX.utils.book_append_sheet(rankWb, rankWs, "Ranking");
+    const rankBuf = XLSX.write(rankWb, { type: "buffer", bookType: "xlsx" }) as Buffer;
+
+    const rRes = await commitImportBatchAsync(slug, "ranking", rankBuf, {
+      actorId: "dir-1",
+      actorRole: "DIRECTOR",
+      clientMutationId: "merge-test-ranking-1",
+    });
+    expect(rRes.committedCount).toBe(1);
+    expect(rRes.existingEntriesPreserved).toBe(2);
+
+    const store = getOrCreateTournament(slug);
+    expect(store.entries).toHaveLength(2);
+    expect(store.entries.find((e) => e.playerName === "Aarav Patel")?.seed).toBe(1);
+    expect(store.entries.find((e) => e.playerName === "Vivaan Shah")?.seed).toBeNull();
+
+    // Re-importing entries without seed must preserve existing seed=1
+    await commitImportBatchAsync(slug, "entries", entriesBuf, {
+      actorId: "dir-1",
+      actorRole: "DIRECTOR",
+      clientMutationId: "merge-test-entries-2",
+    });
+    expect(store.entries).toHaveLength(2);
+    expect(store.entries.find((e) => e.playerName === "Aarav Patel")?.seed).toBe(1);
+
+    // Categories API helper puts Men's Open Singles first with accurate counts
+    const catRes = await getTournamentCategoriesAsync(slug);
+    expect(catRes.categories[0]?.name).toBe("Men's Open Singles");
+    expect(catRes.categories[0]?.activeEntries).toBe(2);
+    expect(catRes.categories[0]?.seededEntries).toBe(1);
+  });
 });

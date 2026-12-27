@@ -42,6 +42,7 @@ import {
 import type { UserRole } from "@/lib/auth";
 import { publishCourtboardEvent } from "@/lib/realtime";
 import {
+  applyRankingSeedsToDb,
   createTournamentInDb,
   getDbIfConfigured,
   listTournamentsFromDb,
@@ -51,8 +52,11 @@ import {
   persistTeamRostersToDb,
   recordMatchScoreInDbTx,
   selectDashboardKPIsFromDb,
+  selectEntriesForMatchingFromDb,
   selectMatchesAndTiesFromDb,
+  selectTournamentCategoriesFromDb,
   updateTournamentSettingsInDb,
+  type TournamentCategorySummary,
 } from "@/db/repository";
 import {
   slugifyTournamentCode,
@@ -516,7 +520,15 @@ export function commitImportBatch(
 
   if (kind === "entries") {
     const p = previewEntriesImport(buffer, { referenceDate: meta.referenceDate });
-    t.entries = p.entries;
+    const byCode = new Map(t.entries.map((existing) => [existing.entryCode, existing]));
+    for (const incoming of p.entries) {
+      const prev = byCode.get(incoming.entryCode);
+      byCode.set(incoming.entryCode, {
+        ...incoming,
+        seed: incoming.seed !== null ? incoming.seed : (prev?.seed ?? null),
+      });
+    }
+    t.entries = [...byCode.values()];
     committedCount = p.entries.length;
     previewSummary = {
       layout: p.layout,
@@ -526,6 +538,7 @@ export function commitImportBatch(
       partnerOnlyCount: p.partnerOnlyCount,
       totalTransactionsSplit: p.totalTransactionsSplit,
       staleTotalMismatches: p.staleTotalMismatches.length,
+      totalEntriesAfterMerge: t.entries.length,
     };
   } else if (kind === "ranking") {
     const p = previewRankingImport(buffer, {
@@ -1902,6 +1915,213 @@ export async function buildAndSavePressResultAsync(
   );
   await persistPressResultToDb(db, tournamentId, bulletin).catch(() => {});
   return bulletin;
+}
+
+export async function getTournamentCategoriesAsync(tournamentId: string): Promise<{
+  tournamentId: string;
+  tournamentName: string;
+  mode: TournamentMode;
+  categories: TournamentCategorySummary[];
+}> {
+  const db = getDbIfConfigured();
+  if (db) {
+    return selectTournamentCategoriesFromDb(db, tournamentId);
+  }
+  const t = getOrCreateTournament(tournamentId);
+  const categories = DEFAULT_CATEGORIES.map((c) => {
+    const catEntries = t.entries.filter(
+      (e) => e.categoryName.toLowerCase() === c.name.toLowerCase(),
+    );
+    const activeEntries = catEntries.filter((e) => e.entryStatus === "ACTIVE");
+    const seededEntries = activeEntries.filter((e) => e.seed !== null);
+    const catTeams = t.teams.filter(
+      (tm) => tm.category.toLowerCase() === c.name.toLowerCase(),
+    );
+    const catMatches = [...t.matches.values()].filter(
+      (m) =>
+        m.categoryName.toLowerCase() === c.name.toLowerCase() &&
+        m.status !== "BYE",
+    );
+    return {
+      id: c.id,
+      code: c.code,
+      name: c.name,
+      eventKind: c.eventKind,
+      gender: c.gender,
+      activeEntries: activeEntries.length,
+      totalEntries: catEntries.length,
+      seededEntries: seededEntries.length,
+      teamsCount: catTeams.length,
+      matchesCount: catMatches.length,
+    };
+  }).sort((a, b) => {
+    const countA = t.mode === "TEAM" ? a.teamsCount || a.activeEntries : a.activeEntries;
+    const countB = t.mode === "TEAM" ? b.teamsCount || b.activeEntries : b.activeEntries;
+    if (countB !== countA) return countB - countA;
+    return a.name.localeCompare(b.name);
+  });
+
+  return {
+    tournamentId: t.slug,
+    tournamentName: t.name,
+    mode: t.mode,
+    categories,
+  };
+}
+
+export async function runImportPreviewAsync(
+  tournamentId: string,
+  kind: ImportKind,
+  buffer: Buffer,
+  options?: { referenceDate?: string; fuzzyThreshold?: number; defaultCategory?: string },
+): Promise<EntriesImportPreview | RankingImportPreview | TeamRostersImportPreview> {
+  if (kind !== "ranking") {
+    return runImportPreview(tournamentId, kind, buffer, options);
+  }
+  const db = getDbIfConfigured();
+  if (!db) {
+    return runImportPreview(tournamentId, kind, buffer, options);
+  }
+  const existingDbEntries = await selectEntriesForMatchingFromDb(db, tournamentId);
+  return previewRankingImport(buffer, {
+    existingEntries: existingDbEntries.map((e) => ({
+      id: e.entryCode,
+      playerName: e.playerName,
+      categoryName: e.categoryName,
+      clubCanonical: e.clubCanonical,
+    })),
+    fuzzyThreshold: options?.fuzzyThreshold ?? 0.78,
+  });
+}
+
+export async function commitImportBatchAsync(
+  tournamentId: string,
+  kind: ImportKind,
+  buffer: Buffer,
+  meta: { actorId: string; actorRole: UserRole; clientMutationId: string; referenceDate?: string },
+): Promise<{
+  kind: ImportKind;
+  committedCount: number;
+  existingEntriesPreserved?: number;
+  previewSummary: Record<string, unknown>;
+}> {
+  const db = getDbIfConfigured();
+  if (!db) {
+    const memRes = commitImportBatch(tournamentId, kind, buffer, meta);
+    const t = getOrCreateTournament(tournamentId);
+    return {
+      ...memRes,
+      existingEntriesPreserved: t.entries.filter((e) => e.entryStatus === "ACTIVE").length,
+    };
+  }
+
+  if (kind === "entries") {
+    const p = previewEntriesImport(buffer, { referenceDate: meta.referenceDate });
+    const dbRes = await persistEntriesToDb(db, tournamentId, p.entries);
+    // Keep in-memory mirror merged (never overwrite seeds with null)
+    const t = getOrCreateTournament(tournamentId);
+    const byCode = new Map(t.entries.map((e) => [e.entryCode, e]));
+    for (const incoming of p.entries) {
+      const prev = byCode.get(incoming.entryCode);
+      byCode.set(incoming.entryCode, {
+        ...incoming,
+        seed: incoming.seed !== null ? incoming.seed : (prev?.seed ?? null),
+      });
+    }
+    t.entries = [...byCode.values()];
+    return {
+      kind,
+      committedCount: dbRes.persisted,
+      existingEntriesPreserved: t.entries.filter((e) => e.entryStatus === "ACTIVE").length,
+      previewSummary: {
+        layout: p.layout,
+        playerRowsCount: p.playerRowsCount,
+        activeEntriesCount: p.activeEntriesCount,
+        withdrawnPlayersCount: p.withdrawnPlayersCount,
+        partnerOnlyCount: p.partnerOnlyCount,
+        totalTransactionsSplit: p.totalTransactionsSplit,
+        staleTotalMismatches: p.staleTotalMismatches.length,
+      },
+    };
+  }
+
+  if (kind === "ranking") {
+    const existingDbEntries = await selectEntriesForMatchingFromDb(db, tournamentId);
+    const p = previewRankingImport(buffer, {
+      existingEntries: existingDbEntries.map((e) => ({
+        id: e.entryCode,
+        playerName: e.playerName,
+        categoryName: e.categoryName,
+        clubCanonical: e.clubCanonical,
+      })),
+    });
+
+    const updates: Array<{ entryCode: string; seed: number }> = [];
+    for (const row of p.rows) {
+      if (
+        (row.matchStatus === "EXACT" || row.matchStatus === "FUZZY") &&
+        row.matchedEntry?.id &&
+        row.rank !== null
+      ) {
+        updates.push({ entryCode: row.matchedEntry.id, seed: row.rank });
+      }
+    }
+
+    const dbRes = await applyRankingSeedsToDb(db, tournamentId, updates);
+    // Mirror updates in-memory without touching/deleting unrelated entries
+    const t = getOrCreateTournament(tournamentId);
+    for (const u of updates) {
+      const entry = t.entries.find((e) => e.entryCode === u.entryCode);
+      if (entry) entry.seed = u.seed;
+    }
+
+    return {
+      kind,
+      committedCount: dbRes.updatedCount,
+      existingEntriesPreserved: dbRes.totalEntriesPreserved,
+      previewSummary: {
+        totalRowsImported: p.totalRowsImported,
+        colBMismatchCount: p.colBMismatchCount,
+        tiedRowsCount: p.tiedRowsCount,
+        exactMatchesCount: p.exactMatchesCount,
+        fuzzyMatchesCount: p.fuzzyMatchesCount,
+        unmatchedCount: p.unmatchedCount,
+        seedsUpdated: dbRes.updatedCount,
+        entriesPreserved: dbRes.totalEntriesPreserved,
+      },
+    };
+  }
+
+  const p = previewTeamRostersImport(buffer, { referenceDate: meta.referenceDate });
+  const mappedTeams: TeamRosterEntry[] = p.teams.map((tm, idx) => ({
+    id: tm.teamCode,
+    name: tm.teamName,
+    category: tm.categoryName,
+    clubCanonical: tm.unitCanonical,
+    clubIsIndependent: tm.unitIsIndependent,
+    seed: tm.seed,
+    srNo: idx + 1,
+    eligibilityStatus: tm.computedEligibilityStatus,
+    eligibilityErrors: tm.eligibilityErrors,
+    players: tm.players.map((pl) => ({
+      id: pl.externalId ?? `${tm.teamCode}-P${pl.slotIndex}`,
+      name: pl.name,
+      isReserve: pl.isReserve,
+    })),
+  }));
+  const dbRes = await persistTeamRostersToDb(db, tournamentId, mappedTeams);
+  const t = getOrCreateTournament(tournamentId);
+  t.teams = mappedTeams;
+  return {
+    kind,
+    committedCount: dbRes.persistedTeams,
+    previewSummary: {
+      teamsCount: p.teamsCount,
+      validTeamsCount: p.validTeamsCount,
+      invalidTeamsCount: p.invalidTeamsCount,
+      duplicateCrossTeamCount: p.duplicateCrossTeamCount,
+    },
+  };
 }
 
 // Keep unused Drizzle helpers referenced cleanly for future synchronous commit path

@@ -1,22 +1,114 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { AppNav } from "@/components/AppNav";
 import { StaffAuthGate, type ActiveStaffAuth } from "@/components/StaffAuthGate";
 import { useTournament } from "@/components/TournamentContext";
 import { useToast } from "@/components/ToastContext";
 import { staffFetch } from "@/lib/supabase-client";
-import { Check, Copy, Send, Wrench } from "lucide-react";
+import { AlertTriangle, Check, Copy, Send, Wrench } from "lucide-react";
+
+interface CategoryOption {
+  id: string;
+  code: string;
+  name: string;
+  eventKind: "SINGLES" | "DOUBLES" | "TEAM";
+  gender: "MALE" | "FEMALE" | "MIXED" | "ALL";
+  activeEntries: number;
+  totalEntries: number;
+  seededEntries: number;
+  teamsCount: number;
+  matchesCount: number;
+}
+
+function getParticipantCount(c: CategoryOption, mode: string): number {
+  return mode === "TEAM" || c.eventKind === "TEAM" ? c.teamsCount || c.activeEntries : c.activeEntries;
+}
+
+function formatCategoryLabel(c: CategoryOption, mode: string): string {
+  const isTeam = mode === "TEAM" || c.eventKind === "TEAM";
+  const count = getParticipantCount(c, mode);
+  const unit = isTeam ? (count === 1 ? "team" : "teams") : count === 1 ? "entry" : "entries";
+  const seedInfo = !isTeam && c.seededEntries > 0 ? `, ${c.seededEntries} seeded` : "";
+  return `${c.name} (${count} ${unit}${seedInfo})`;
+}
 
 function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
-  const { activeSlug, activeTournament } = useTournament();
+  const { activeSlug, activeTournament, withTournamentQuery } = useTournament();
   const { pushToast } = useToast();
 
   const [bulkText, setBulkText] = useState("MS-R1-M1 | 11-7, 11-5, 11-8\nMS-R1-M2 | 3-1");
-  const [categoryId, setCategoryId] = useState("Men's Team");
+  const [categories, setCategories] = useState<CategoryOption[]>([]);
+  const [tournamentMode, setTournamentMode] = useState<string>(
+    activeTournament?.mode ?? "GROUPS_TO_KO",
+  );
+  const [loadingCats, setLoadingCats] = useState<boolean>(true);
+  const [catsError, setCatsError] = useState<string>("");
+  const [selectedCategory, setSelectedCategory] = useState<string>("");
   const [output, setOutput] = useState<string>("");
   const [whatsapp, setWhatsapp] = useState<string>("");
   const [copied, setCopied] = useState(false);
+
+  const loadCategories = useCallback(
+    async (slug: string) => {
+      if (!slug) return;
+      setLoadingCats(true);
+      try {
+        const res = await fetch(`/api/v1/tournaments/${encodeURIComponent(slug)}/categories`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setCatsError(err.error ?? `Failed to load categories (HTTP ${res.status}).`);
+          setCategories([]);
+          return;
+        }
+        const data = (await res.json()) as {
+          mode?: string;
+          categories?: CategoryOption[];
+        };
+        const mode = data.mode ?? activeTournament?.mode ?? "GROUPS_TO_KO";
+        const list = Array.isArray(data.categories) ? data.categories : [];
+        setTournamentMode(mode);
+        setCategories(list);
+        setCatsError("");
+
+        const firstEligible = list.find((c) => getParticipantCount(c, mode) >= 2);
+        setSelectedCategory((prev) => {
+          if (prev && list.some((c) => c.name === prev && getParticipantCount(c, mode) >= 2)) {
+            return prev;
+          }
+          return firstEligible?.name ?? list[0]?.name ?? "";
+        });
+      } catch (err) {
+        setCatsError(err instanceof Error ? err.message : "Network error loading categories.");
+      } finally {
+        setLoadingCats(false);
+      }
+    },
+    [activeTournament?.mode],
+  );
+
+  useEffect(() => {
+    setSelectedCategory("");
+    void loadCategories(activeSlug);
+  }, [activeSlug, loadCategories]);
+
+  const eligibleCategories = useMemo(
+    () => categories.filter((c) => getParticipantCount(c, tournamentMode) >= 2),
+    [categories, tournamentMode],
+  );
+
+  const activeCategoryObj = useMemo(
+    () => categories.find((c) => c.name === selectedCategory) ?? null,
+    [categories, selectedCategory],
+  );
+
+  const selectedCount = activeCategoryObj
+    ? getParticipantCount(activeCategoryObj, tournamentMode)
+    : 0;
+  const canGenerateForSelected = Boolean(selectedCategory) && selectedCount >= 2;
 
   const runBulkScore = async () => {
     const scores = bulkText
@@ -73,6 +165,9 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
         title: res.ok ? `${label} complete` : `${label} failed (HTTP ${res.status})`,
         message: data.error,
       });
+      if (res.ok) {
+        void loadCategories(activeSlug);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network error.";
       setOutput(JSON.stringify({ error: msg }, null, 2));
@@ -120,51 +215,97 @@ function RefereeWorkspace({ auth }: { auth: ActiveStaffAuth }) {
 
         <section className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
           <h2 className="text-sm font-bold text-slate-900">Draw Pipeline &amp; Team Promotion</h2>
+
           <label className="block text-xs font-medium text-slate-700">
             Target Category
-            <input
-              value={categoryId}
-              onChange={(e) => setCategoryId(e.target.value)}
-              className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
-            />
+            <select
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+              disabled={loadingCats || categories.length === 0}
+              className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60"
+            >
+              {loadingCats && <option value="">Loading categories...</option>}
+              {!loadingCats && categories.length === 0 && (
+                <option value="">No categories configured</option>
+              )}
+              {!loadingCats &&
+                categories.map((cat) => (
+                  <option key={cat.id} value={cat.name}>
+                    {formatCategoryLabel(cat, tournamentMode)}
+                  </option>
+                ))}
+            </select>
           </label>
+
+          {catsError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{catsError}</span>
+            </div>
+          )}
+
+          {!loadingCats && !catsError && eligibleCategories.length === 0 && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs text-amber-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <div>
+                <div className="font-semibold">
+                  No categories have at least 2 active entries yet
+                </div>
+                <p className="mt-0.5 text-[11px] text-amber-800">
+                  Import and commit player entries (or register players) for{" "}
+                  <span className="font-mono">{activeSlug}</span> on the{" "}
+                  <Link
+                    href={withTournamentQuery("/")}
+                    className="font-semibold underline hover:text-amber-950"
+                  >
+                    Control Desk
+                  </Link>{" "}
+                  before generating groups or knockout draws.
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap gap-2 text-xs">
             <button
               type="button"
+              disabled={!canGenerateForSelected}
               onClick={() =>
                 void triggerAction(
-                  `/api/v1/categories/${encodeURIComponent(categoryId)}/groups/generate`,
+                  `/api/v1/categories/${encodeURIComponent(selectedCategory)}/groups/generate`,
                   { groupSize: 4, qualifiersPerGroup: 2 },
                   "Stage 1 groups",
                 )
               }
-              className="rounded-xl bg-indigo-600 px-3 py-2 font-semibold text-white transition hover:bg-indigo-700"
+              className="rounded-xl bg-indigo-600 px-3 py-2 font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-45"
             >
               1. Generate Stage 1 Groups
             </button>
             <button
               type="button"
+              disabled={!canGenerateForSelected}
               onClick={() =>
                 void triggerAction(
-                  `/api/v1/categories/${encodeURIComponent(categoryId)}/draws/generate`,
+                  `/api/v1/categories/${encodeURIComponent(selectedCategory)}/draws/generate`,
                   { qualifiersPerGroup: 2, playThirdPlace: true },
                   "KO promotion",
                 )
               }
-              className="rounded-xl bg-emerald-600 px-3 py-2 font-semibold text-white transition hover:bg-emerald-700"
+              className="rounded-xl bg-emerald-600 px-3 py-2 font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-45"
             >
               2. Promote Groups → KO Draw
             </button>
             <button
               type="button"
+              disabled={!selectedCategory}
               onClick={() =>
                 void triggerAction(
-                  `/api/v1/categories/${encodeURIComponent(categoryId)}/draws/repair`,
+                  `/api/v1/categories/${encodeURIComponent(selectedCategory)}/draws/repair`,
                   {},
                   "Link repair",
                 )
               }
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 font-semibold text-slate-700 transition hover:bg-slate-50"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Wrench className="h-3.5 w-3.5" /> Repair Draw Links
             </button>

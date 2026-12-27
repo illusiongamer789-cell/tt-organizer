@@ -414,7 +414,7 @@ export async function persistEntriesToDb(
         .onConflictDoUpdate({
           target: [entries.tournamentId, entries.entryCode],
           set: {
-            seed: e.seed,
+            seed: e.seed !== null ? e.seed : sql`${entries.seed}`,
             paidStatus: e.paidStatus,
             entryStatus: e.entryStatus,
             eligibilityWarnings: e.warnings as EligibilityWarning[],
@@ -1362,6 +1362,192 @@ export async function recordMatchScoreInDbTx(
         version: updated.version,
         updatedAt: updated.updatedAt.toISOString(),
       },
+    };
+  });
+}
+
+export interface TournamentCategorySummary {
+  id: string;
+  code: string;
+  name: string;
+  eventKind: "SINGLES" | "DOUBLES" | "TEAM";
+  gender: "MALE" | "FEMALE" | "MIXED" | "ALL";
+  activeEntries: number;
+  totalEntries: number;
+  seededEntries: number;
+  teamsCount: number;
+  matchesCount: number;
+}
+
+/**
+ * Returns all categories configured for a tournament along with live active entry,
+ * seeded entry, team roster, and match counts (ordered by activeEntries desc).
+ */
+export async function selectTournamentCategoriesFromDb(
+  db: Database,
+  tournamentSlug: string,
+): Promise<{
+  tournamentId: string;
+  tournamentName: string;
+  mode: TournamentMode;
+  categories: TournamentCategorySummary[];
+}> {
+  const t = await ensureTournamentInDb(db, tournamentSlug);
+
+  const [catRows, entryRows, teamRows, matchRows] = await Promise.all([
+    db.select().from(categories).where(eq(categories.tournamentId, t.id)),
+    db
+      .select({
+        categoryId: entries.categoryId,
+        entryStatus: entries.entryStatus,
+        seed: entries.seed,
+      })
+      .from(entries)
+      .where(eq(entries.tournamentId, t.id)),
+    db
+      .select({
+        categoryId: teamRosters.categoryId,
+      })
+      .from(teamRosters)
+      .where(eq(teamRosters.tournamentId, t.id)),
+    db
+      .select({
+        categoryId: matches.categoryId,
+        status: matches.status,
+      })
+      .from(matches)
+      .where(eq(matches.tournamentId, t.id)),
+  ]);
+
+  const activeByCat = new Map<string, number>();
+  const totalByCat = new Map<string, number>();
+  const seededByCat = new Map<string, number>();
+  const teamsByCat = new Map<string, number>();
+  const matchesByCat = new Map<string, number>();
+
+  for (const e of entryRows) {
+    totalByCat.set(e.categoryId, (totalByCat.get(e.categoryId) ?? 0) + 1);
+    if (e.entryStatus === "ACTIVE") {
+      activeByCat.set(e.categoryId, (activeByCat.get(e.categoryId) ?? 0) + 1);
+      if (e.seed !== null) {
+        seededByCat.set(e.categoryId, (seededByCat.get(e.categoryId) ?? 0) + 1);
+      }
+    }
+  }
+  for (const tm of teamRows) {
+    teamsByCat.set(tm.categoryId, (teamsByCat.get(tm.categoryId) ?? 0) + 1);
+  }
+  for (const m of matchRows) {
+    if (m.status !== "CANCELLED" && m.status !== "BYE") {
+      matchesByCat.set(m.categoryId, (matchesByCat.get(m.categoryId) ?? 0) + 1);
+    }
+  }
+
+  const summaries: TournamentCategorySummary[] = catRows
+    .map((c) => ({
+      id: c.id,
+      code: c.code,
+      name: c.name,
+      eventKind: c.eventKind,
+      gender: c.gender,
+      activeEntries: activeByCat.get(c.id) ?? 0,
+      totalEntries: totalByCat.get(c.id) ?? 0,
+      seededEntries: seededByCat.get(c.id) ?? 0,
+      teamsCount: teamsByCat.get(c.id) ?? 0,
+      matchesCount: matchesByCat.get(c.id) ?? 0,
+    }))
+    .sort((a, b) => {
+      const countA = t.mode === "TEAM" ? a.teamsCount || a.activeEntries : a.activeEntries;
+      const countB = t.mode === "TEAM" ? b.teamsCount || b.activeEntries : b.activeEntries;
+      if (countB !== countA) return countB - countA;
+      return a.name.localeCompare(b.name);
+    });
+
+  return {
+    tournamentId: t.slug,
+    tournamentName: t.name,
+    mode: t.mode,
+    categories: summaries,
+  };
+}
+
+/**
+ * Fetches active entries in a tournament for ranking/seeding fuzzy matching.
+ */
+export async function selectEntriesForMatchingFromDb(
+  db: Database,
+  tournamentSlug: string,
+): Promise<
+  Array<{
+    uuid: string;
+    entryCode: string;
+    playerName: string;
+    categoryName: string;
+    clubCanonical: string;
+    seed: number | null;
+  }>
+> {
+  const t = await ensureTournamentInDb(db, tournamentSlug);
+
+  const [entryRows, catRows, playerRows, clubRows] = await Promise.all([
+    db.select().from(entries).where(eq(entries.tournamentId, t.id)),
+    db.select({ id: categories.id, name: categories.name }).from(categories).where(eq(categories.tournamentId, t.id)),
+    db.select({ id: players.id, fullName: players.fullName }).from(players),
+    db.select({ id: clubs.id, canonicalName: clubs.canonicalName }).from(clubs),
+  ]);
+
+  const catById = new Map(catRows.map((c) => [c.id, c.name]));
+  const playerById = new Map(playerRows.map((p) => [p.id, p.fullName]));
+  const clubById = new Map(clubRows.map((c) => [c.id, c.canonicalName]));
+
+  return entryRows
+    .filter((e) => e.entryStatus === "ACTIVE")
+    .map((e) => ({
+      uuid: e.id,
+      entryCode: e.entryCode,
+      playerName: playerById.get(e.playerId) ?? e.entryCode,
+      categoryName: catById.get(e.categoryId) ?? "",
+      clubCanonical: (e.clubId ? clubById.get(e.clubId) : "") ?? "",
+      seed: e.seed,
+    }));
+}
+
+/**
+ * Merges ranking seeds onto existing matched entries strictly via UPDATE.
+ * Never deletes, truncates, or overwrites unrelated entry fields or payment records.
+ */
+export async function applyRankingSeedsToDb(
+  db: Database,
+  tournamentSlug: string,
+  updates: Array<{ entryCode: string; seed: number }>,
+): Promise<{ updatedCount: number; totalEntriesPreserved: number }> {
+  return db.transaction(async (tx) => {
+    const t = await ensureTournamentInDb(tx as unknown as Database, tournamentSlug);
+    let updatedCount = 0;
+
+    for (const u of updates) {
+      if (!u.entryCode || !Number.isFinite(u.seed) || u.seed <= 0) continue;
+      const updated = await tx
+        .update(entries)
+        .set({ seed: Math.floor(u.seed), updatedAt: sql`NOW()` })
+        .where(
+          and(
+            eq(entries.tournamentId, t.id),
+            eq(entries.entryCode, u.entryCode),
+          ),
+        )
+        .returning({ id: entries.id });
+      if (updated.length > 0) updatedCount++;
+    }
+
+    const [totalRow] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(entries)
+      .where(and(eq(entries.tournamentId, t.id), eq(entries.entryStatus, "ACTIVE")));
+
+    return {
+      updatedCount,
+      totalEntriesPreserved: Number(totalRow?.count ?? 0),
     };
   });
 }

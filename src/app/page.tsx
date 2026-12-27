@@ -6,6 +6,7 @@ import {
   Award,
   Calendar,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FileArchive,
@@ -88,11 +89,14 @@ export default function TournamentDeskPage() {
 
   const [importKind, setImportKind] = useState<"entries" | "ranking" | "team_rosters">("entries");
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [committingImport, setCommittingImport] = useState<boolean>(false);
+  const [lastCommitSummary, setLastCommitSummary] = useState<string>("");
   const [previewResult, setPreviewResult] = useState<{
     kind: "entries" | "ranking" | "team_rosters";
     data: EntriesImportPreview | RankingImportPreview | TeamRostersImportPreview;
     rawJson: string;
     fileName: string;
+    file: File;
   } | null>(null);
 
   const [whatsappText, setWhatsappText] = useState<string>("");
@@ -139,6 +143,7 @@ export default function TournamentDeskPage() {
 
   useEffect(() => {
     setPreviewResult(null);
+    setLastCommitSummary("");
     setWhatsappText("");
     void refreshKpis(activeSlug);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -227,6 +232,7 @@ export default function TournamentDeskPage() {
   const handlePreviewUpload = async (file: File | null) => {
     if (!file) return;
     setPreviewLoading(true);
+    setLastCommitSummary("");
     try {
       const form = new FormData();
       form.append("kind", importKind);
@@ -253,6 +259,7 @@ export default function TournamentDeskPage() {
         data: data.preview,
         rawJson: JSON.stringify(data, null, 2),
         fileName: file.name,
+        file,
       });
       pushToast({
         variant: "success",
@@ -267,6 +274,69 @@ export default function TournamentDeskPage() {
       });
     } finally {
       setPreviewLoading(false);
+    }
+  };
+
+  const handleCommitImport = async () => {
+    if (!previewResult) return;
+    setCommittingImport(true);
+    try {
+      const form = new FormData();
+      form.append("kind", previewResult.kind);
+      form.append("file", previewResult.file);
+      const res = await staffFetch(
+        `/api/v1/tournaments/${encodeURIComponent(activeSlug)}/imports/commit`,
+        {
+          method: "POST",
+          headers: {
+            "Idempotency-Key": `import-${activeSlug}-${previewResult.kind}-${Date.now()}`,
+          },
+          body: form,
+        },
+        { getHeaders: getAuthHeaders },
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        kind?: string;
+        committedCount?: number;
+        existingEntriesPreserved?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        pushToast({
+          variant: "error",
+          title: res.status === 401 ? "Sign in required" : "Import commit failed",
+          message: data.error ?? `HTTP ${res.status}`,
+        });
+        return;
+      }
+
+      const summary =
+        previewResult.kind === "ranking"
+          ? `Merged ${data.committedCount ?? 0} seed rank(s) onto existing entries (${data.existingEntriesPreserved ?? 0} active entries preserved).`
+          : previewResult.kind === "team_rosters"
+            ? `Committed ${data.committedCount ?? 0} team roster(s) to ${activeSlug}.`
+            : `Committed ${data.committedCount ?? 0} player entry row(s) to ${activeSlug}.`;
+
+      setLastCommitSummary(summary);
+      pushToast({
+        variant: "success",
+        title: "Import committed",
+        message: summary,
+      });
+
+      // Immediately refresh live KPIs and tournament counts from the database
+      await Promise.all([
+        refreshKpis(activeSlug),
+        refreshTournaments(activeSlug),
+      ]);
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: "Commit error",
+        message: err instanceof Error ? err.message : "Could not commit import.",
+      });
+    } finally {
+      setCommittingImport(false);
     }
   };
 
@@ -643,12 +713,39 @@ export default function TournamentDeskPage() {
                   />
                 </label>
 
+                {lastCommitSummary && (
+                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                    <span>{lastCommitSummary}</span>
+                  </div>
+                )}
+
                 {previewResult && (
-                  <ImportPreviewTable
-                    kind={previewResult.kind}
-                    data={previewResult.data}
-                    rawJson={previewResult.rawJson}
-                  />
+                  <>
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-100 bg-indigo-50/50 px-3.5 py-2.5">
+                      <span className="text-[11px] text-slate-600">
+                        {previewResult.kind === "ranking"
+                          ? "Merges matched seed ranks onto existing entries — never deletes entries."
+                          : previewResult.kind === "team_rosters"
+                            ? `Saves valid team rosters to ${activeSlug}.`
+                            : `Merges entries into ${activeSlug} (preserves existing seeds).`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={committingImport}
+                        onClick={() => void handleCommitImport()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {committingImport ? "Committing..." : "Commit Import"}
+                      </button>
+                    </div>
+                    <ImportPreviewTable
+                      kind={previewResult.kind}
+                      data={previewResult.data}
+                      rawJson={previewResult.rawJson}
+                    />
+                  </>
                 )}
               </div>
             )}
