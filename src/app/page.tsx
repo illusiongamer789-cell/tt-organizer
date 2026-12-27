@@ -4,29 +4,25 @@ import React, { useEffect, useState } from "react";
 import {
   Activity,
   Award,
+  Building2,
   Calendar,
   Check,
-  CheckCircle2,
   Copy,
   Download,
   FileArchive,
-  FileSpreadsheet,
   FileText,
   Layers,
-  Lock,
   MapPin,
   RefreshCw,
   Send,
   Table2,
   Trophy,
-  Upload,
   Users,
   WifiOff,
-  Building2,
 } from "lucide-react";
 import { AppNav } from "@/components/AppNav";
 import { ConflictDiffModal } from "@/components/ConflictDiffModal";
-import { ImportPreviewTable } from "@/components/ImportPreviewTable";
+import { ImporterWizard } from "@/components/ImporterWizard";
 import { useTournament } from "@/components/TournamentContext";
 import { useToast } from "@/components/ToastContext";
 import { getOfflineDb, type OfflineMutation } from "@/lib/offline/db";
@@ -45,11 +41,6 @@ import {
   type TournamentMode,
 } from "@/lib/tournament-types";
 import type { DashboardKPIs } from "@/lib/tournament-store";
-import type {
-  EntriesImportPreview,
-  RankingImportPreview,
-  TeamRostersImportPreview,
-} from "@/importers";
 
 function parseRatio(value: string | number): { done: number; total: number } | null {
   if (typeof value !== "string") return null;
@@ -87,18 +78,6 @@ export default function TournamentDeskPage() {
   const [conflicts, setConflicts] = useState<OfflineMutation[]>([]);
   const [showConflicts, setShowConflicts] = useState<boolean>(false);
 
-  const [importKind, setImportKind] = useState<"entries" | "ranking" | "team_rosters">("entries");
-  const [previewLoading, setPreviewLoading] = useState<boolean>(false);
-  const [committingImport, setCommittingImport] = useState<boolean>(false);
-  const [lastCommitSummary, setLastCommitSummary] = useState<string>("");
-  const [previewResult, setPreviewResult] = useState<{
-    kind: "entries" | "ranking" | "team_rosters";
-    data: EntriesImportPreview | RankingImportPreview | TeamRostersImportPreview;
-    rawJson: string;
-    fileName: string;
-    file: File;
-  } | null>(null);
-
   const [whatsappText, setWhatsappText] = useState<string>("");
   const [generatingPress, setGeneratingPress] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
@@ -129,6 +108,17 @@ export default function TournamentDeskPage() {
     }
   };
 
+  const refreshCategories = async (slug = activeSlug) => {
+    if (!slug) return;
+    try {
+      await fetch(`/api/v1/tournaments/${encodeURIComponent(slug)}/categories`, {
+        cache: "no-store",
+      });
+    } catch {
+      // Non-blocking refresh
+    }
+  };
+
   const refreshQueueState = async () => {
     try {
       const db = getOfflineDb();
@@ -142,8 +132,6 @@ export default function TournamentDeskPage() {
   };
 
   useEffect(() => {
-    setPreviewResult(null);
-    setLastCommitSummary("");
     setWhatsappText("");
     void refreshKpis(activeSlug);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -226,117 +214,6 @@ export default function TournamentDeskPage() {
         title: "Network error",
         message: err instanceof Error ? err.message : "Could not update settings.",
       });
-    }
-  };
-
-  const handlePreviewUpload = async (file: File | null) => {
-    if (!file) return;
-    setPreviewLoading(true);
-    setLastCommitSummary("");
-    try {
-      const form = new FormData();
-      form.append("kind", importKind);
-      form.append("file", file);
-      const res = await staffFetch(
-        `/api/v1/tournaments/${encodeURIComponent(activeSlug)}/imports/preview`,
-        { method: "POST", body: form },
-        { getHeaders: getAuthHeaders },
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        preview?: EntriesImportPreview | RankingImportPreview | TeamRostersImportPreview;
-        error?: string;
-      };
-      if (!res.ok || !data.preview) {
-        pushToast({
-          variant: "error",
-          title: res.status === 401 ? "Sign in required" : "Preview failed",
-          message: data.error ?? `HTTP ${res.status}`,
-        });
-        return;
-      }
-      setPreviewResult({
-        kind: importKind,
-        data: data.preview,
-        rawJson: JSON.stringify(data, null, 2),
-        fileName: file.name,
-        file,
-      });
-      pushToast({
-        variant: "success",
-        title: "Dry-run preview ready",
-        message: file.name,
-      });
-    } catch (err) {
-      pushToast({
-        variant: "error",
-        title: "Upload failed",
-        message: err instanceof Error ? err.message : "Could not preview file.",
-      });
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
-  const handleCommitImport = async () => {
-    if (!previewResult) return;
-    setCommittingImport(true);
-    try {
-      const form = new FormData();
-      form.append("kind", previewResult.kind);
-      form.append("file", previewResult.file);
-      const res = await staffFetch(
-        `/api/v1/tournaments/${encodeURIComponent(activeSlug)}/imports/commit`,
-        {
-          method: "POST",
-          headers: {
-            "Idempotency-Key": `import-${activeSlug}-${previewResult.kind}-${Date.now()}`,
-          },
-          body: form,
-        },
-        { getHeaders: getAuthHeaders },
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        kind?: string;
-        committedCount?: number;
-        existingEntriesPreserved?: number;
-        error?: string;
-      };
-      if (!res.ok) {
-        pushToast({
-          variant: "error",
-          title: res.status === 401 ? "Sign in required" : "Import commit failed",
-          message: data.error ?? `HTTP ${res.status}`,
-        });
-        return;
-      }
-
-      const summary =
-        previewResult.kind === "ranking"
-          ? `Merged ${data.committedCount ?? 0} seed rank(s) onto existing entries (${data.existingEntriesPreserved ?? 0} active entries preserved).`
-          : previewResult.kind === "team_rosters"
-            ? `Committed ${data.committedCount ?? 0} team roster(s) to ${activeSlug}.`
-            : `Committed ${data.committedCount ?? 0} player entry row(s) to ${activeSlug}.`;
-
-      setLastCommitSummary(summary);
-      pushToast({
-        variant: "success",
-        title: "Import committed",
-        message: summary,
-      });
-
-      // Immediately refresh live KPIs and tournament counts from the database
-      await Promise.all([
-        refreshKpis(activeSlug),
-        refreshTournaments(activeSlug),
-      ]);
-    } catch (err) {
-      pushToast({
-        variant: "error",
-        title: "Commit error",
-        message: err instanceof Error ? err.message : "Could not commit import.",
-      });
-    } finally {
-      setCommittingImport(false);
     }
   };
 
@@ -636,120 +513,22 @@ export default function TournamentDeskPage() {
               })}
         </section>
 
-        {/* Importer + Exports & Bulletin */}
+        {/* 3-Step Intake Importer + Exports & Bulletin */}
         <section className="grid gap-5 lg:grid-cols-12">
-          {/* Excel / CSV Importer */}
-          <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs lg:col-span-7">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
-                  <FileSpreadsheet className="h-4.5 w-4.5" />
-                </div>
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    Excel / CSV Importer
-                  </h2>
-                  <p className="text-[11px] text-slate-500">
-                    Dry-run validation preview for Entries, Rankings, and Team Rosters
-                  </p>
-                </div>
-              </div>
-
-              <select
-                value={importKind}
-                onChange={(e) => {
-                  setImportKind(e.target.value as "entries" | "ranking" | "team_rosters");
-                  setPreviewResult(null);
-                }}
-                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
-              >
-                <option value="entries">Entries (Matrix / Flat)</option>
-                <option value="ranking">Ranking (Section Headers)</option>
-                <option value="team_rosters">Team Rosters</option>
-              </select>
-            </div>
-
-            {!canPreviewImport ? (
-              <div className="mt-5 flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 px-6 py-10 text-center">
-                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
-                  <Lock className="h-5 w-5" />
-                </div>
-                <h3 className="mt-3 text-sm font-bold text-slate-900">
-                  Sign in to preview &amp; import
-                </h3>
-                <p className="mt-1 max-w-xs text-xs text-slate-500">
-                  Director, Chief Referee, or Registration Desk credentials are required to run Excel/CSV dry-run imports.
-                </p>
-                <button
-                  type="button"
-                  onClick={openSignIn}
-                  className="mt-4 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700"
-                >
-                  Sign In to Continue
-                </button>
-              </div>
-            ) : (
-              <div className="mt-4">
-                <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-slate-50/60 px-4 py-6 text-center transition hover:border-indigo-400 hover:bg-indigo-50/30">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white text-indigo-600 shadow-xs ring-1 ring-slate-200/80">
-                    <Upload className="h-4.5 w-4.5" />
-                  </div>
-                  <div className="text-xs font-semibold text-slate-800">
-                    {previewLoading
-                      ? "Parsing spreadsheet..."
-                      : previewResult
-                        ? `Uploaded: ${previewResult.fileName} (click to replace)`
-                        : "Choose .xlsx, .xls, or .csv file"}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Validates DOB cutoffs, duplicates, club aliases, and multi-line payment refs
-                  </div>
-                  <input
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    disabled={previewLoading}
-                    onChange={(e) => void handlePreviewUpload(e.target.files?.[0] ?? null)}
-                    className="sr-only"
-                  />
-                </label>
-
-                {lastCommitSummary && (
-                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-                    <span>{lastCommitSummary}</span>
-                  </div>
-                )}
-
-                {previewResult && (
-                  <>
-                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-100 bg-indigo-50/50 px-3.5 py-2.5">
-                      <span className="text-[11px] text-slate-600">
-                        {previewResult.kind === "ranking"
-                          ? "Merges matched seed ranks onto existing entries — never deletes entries."
-                          : previewResult.kind === "team_rosters"
-                            ? `Saves valid team rosters to ${activeSlug}.`
-                            : `Merges entries into ${activeSlug} (preserves existing seeds).`}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={committingImport}
-                        onClick={() => void handleCommitImport()}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {committingImport ? "Committing..." : "Commit Import"}
-                      </button>
-                    </div>
-                    <ImportPreviewTable
-                      kind={previewResult.kind}
-                      data={previewResult.data}
-                      rawJson={previewResult.rawJson}
-                    />
-                  </>
-                )}
-              </div>
-            )}
-          </div>
+          <ImporterWizard
+            activeSlug={activeSlug}
+            tournamentLevel={tournamentLevel}
+            canPreviewImport={canPreviewImport}
+            onRequireSignIn={openSignIn}
+            getAuthHeaders={getAuthHeaders}
+            onCommitted={async () => {
+              await Promise.all([
+                refreshKpis(activeSlug),
+                refreshCategories(activeSlug),
+                refreshTournaments(activeSlug),
+              ]);
+            }}
+          />
 
           {/* Exports & WhatsApp Bulletin */}
           <div className="flex flex-col gap-5 lg:col-span-5">

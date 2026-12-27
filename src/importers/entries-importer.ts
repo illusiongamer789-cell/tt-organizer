@@ -20,6 +20,8 @@ export interface EntriesImportOptions {
   clubAliases?: Record<string, string>;
   defaultCategory?: string;
   sheetName?: string;
+  headerRowIndex?: number;
+  columnMapping?: Record<string, number | null>;
 }
 
 export interface ImportedEntryPreview {
@@ -196,8 +198,12 @@ export function previewEntriesImport(
 
   const refDate = options.referenceDate ?? new Date().toISOString().slice(0, 10);
   const aliases = options.clubAliases ?? DEFAULT_CLUB_ALIASES;
-  const headers = (rows[0] ?? []).map((h) => normalizeWhitespace(h));
-  const matrixMode = isMatrixLayout(headers);
+  const hdrIdx =
+    typeof options.headerRowIndex === "number" && options.headerRowIndex >= 0
+      ? options.headerRowIndex
+      : 0;
+  const headers = (rows[hdrIdx] ?? []).map((h) => normalizeWhitespace(h));
+  const matrixMode = !options.columnMapping && isMatrixLayout(headers);
 
   const preview: EntriesImportPreview = {
     layout: matrixMode ? "MATRIX" : "FLAT",
@@ -222,7 +228,16 @@ export function previewEntriesImport(
   if (matrixMode) {
     parseMatrixEntries(rows, headers, refDate, aliases, preview);
   } else {
-    parseFlatEntries(rows, headers, refDate, aliases, options.defaultCategory ?? "", preview);
+    parseFlatEntries(
+      rows,
+      headers,
+      refDate,
+      aliases,
+      options.defaultCategory ?? "",
+      preview,
+      hdrIdx,
+      options.columnMapping,
+    );
   }
 
   // Detect shared phones (coach/academy numbers — warn, never merge!)
@@ -512,27 +527,39 @@ function parseFlatEntries(
   aliases: Record<string, string>,
   defaultCategory: string,
   preview: EntriesImportPreview,
+  hdrIdx = 0,
+  columnMapping?: Record<string, number | null>,
 ): void {
-  const idCol = findHeaderCol(headers, [/entry\s*id/i, /player\s*id/i, /^sr/i]);
-  const nameCol = findHeaderCol(headers, [/player\s*name/i, /full\s*name/i, /^name$/i]);
-  const catCol = findHeaderCol(headers, [/event/i, /category/i]);
-  const clubCol = findHeaderCol(headers, [/club/i, /school/i, /academy/i, /unit/i]);
-  const seedCol = findHeaderCol(headers, [/seed/i]);
-  const phoneCol = findHeaderCol(headers, [/phone/i, /whatsapp/i, /mobile/i]);
-  const dobCol = findHeaderCol(headers, [/dob/i, /birth/i]);
-  const feeCol = findHeaderCol(headers, [/fee/i]);
-  const txCol = findHeaderCol(headers, [/utr/i, /transaction/i]);
-  const statusCol = findHeaderCol(headers, [/entry\s*status/i, /^status$/i]);
+  const resolveCol = (key: string, patterns: RegExp[]): number => {
+    const ov = columnMapping?.[key];
+    if (typeof ov === "number" && ov >= 0) return ov;
+    if (ov === null) return -1;
+    return findHeaderCol(headers, patterns);
+  };
+
+  const idCol = resolveCol("entryId", [/entry\s*id/i, /player\s*id/i, /ttfi\s*id/i, /state\s*id/i, /^sr\.?\s*no/i]);
+  const nameCol = resolveCol("playerName", [/player\s*name/i, /full\s*name/i, /\bathlete\b/i, /\bcompetitor\b/i, /\bparticipant\b/i, /^name$/i]);
+  const catCol = resolveCol("category", [/\bevent\b/i, /\bcategory\b/i, /age\s*group/i, /\bdivision\b/i]);
+  const clubCol = resolveCol("club", [/\bclub\b/i, /\bschool\b/i, /\bacademy\b/i, /\bunit\b/i, /\bdistrict\b/i, /\bstate\b/i, /association/i]);
+  const seedCol = resolveCol("seed", [/^seed$/i, /seed\s*no/i, /final\s*rank/i, /\branking\b/i, /\brank\b/i]);
+  const phoneCol = resolveCol("phone", [/\bphone\b/i, /whatsapp/i, /\bmobile\b/i, /\bcontact\b/i]);
+  const emailCol = resolveCol("email", [/e-?mail/i]);
+  const dobCol = resolveCol("dob", [/\bd\.?o\.?b\.?\b/i, /birth/i, /\by\.?o\.?b\.?\b/i, /year\s*of\s*birth/i]);
+  const feeCol = resolveCol("fee", [/\bfee\b/i, /\bamount\b/i, /\btotal\b/i]);
+  const paidCol = resolveCol("paidStatus", [/payment\s*status/i, /paid\s*status/i, /fee\s*status/i, /^paid$/i]);
+  const txCol = resolveCol("utr", [/\butr\b/i, /transaction/i, /\btxn\b/i, /payment\s*ref/i, /receipt/i]);
+  const statusCol = resolveCol("entryStatus", [/entry\s*status/i, /^status$/i, /\bremarks?\b/i]);
 
   let entrySeq = 1;
-  for (let r = 1; r < rows.length; r++) {
+  for (let r = hdrIdx + 1; r < rows.length; r++) {
     const row = rows[r] ?? [];
     const playerName = normalizeWhitespace(row[nameCol >= 0 ? nameCol : 1]);
     if (!playerName) continue;
 
     preview.playerRowsCount++;
+    const rawCatVal = catCol >= 0 ? normalizeWhitespace(row[catCol]) : "";
     const categoryName = normalizeEventLabel(
-      catCol >= 0 ? row[catCol] : defaultCategory,
+      rawCatVal || defaultCategory,
       defaultCategory,
     );
     const dobRaw = dobCol >= 0 ? normalizeWhitespace(row[dobCol]) : "";
@@ -540,6 +567,7 @@ function parseFlatEntries(
     const clubRaw = clubCol >= 0 ? normalizeWhitespace(row[clubCol]) : "";
     const clubInfo = resolveClubAlias(clubRaw, aliases);
     const phone = phoneCol >= 0 ? cleanPhone(row[phoneCol]) : "";
+    const email = emailCol >= 0 ? normalizeWhitespace(row[emailCol]) : "";
     const { feeInr, feeNote } = feeCol >= 0 ? parseFeeField(row[feeCol]) : { feeInr: 0, feeNote: null };
     const transactions = txCol >= 0 ? splitAndClassifyTransactions(row[txCol]) : [];
     if (transactions.length > 1) preview.multiLineTxRowsCount++;
@@ -548,17 +576,57 @@ function parseFlatEntries(
     const rawSeed = seedCol >= 0 ? parseInt(String(row[seedCol] ?? ""), 10) : NaN;
     const seed = Number.isFinite(rawSeed) && rawSeed >= 1 ? rawSeed : null;
     const rawId = idCol >= 0 ? normalizeWhitespace(row[idCol]) : "";
+    const paidTxt = paidCol >= 0 ? normalizeWhitespace(row[paidCol]).toUpperCase() : "";
+    const paidStatus: ImportedEntryPreview["paidStatus"] = paidTxt.includes("VERIF") || paidTxt === "PAID" || paidTxt === "YES"
+      ? "VERIFIED"
+      : paidTxt.includes("EXEMPT") || paidTxt.includes("FREE")
+        ? "EXEMPT"
+        : paidTxt.includes("REFUND")
+          ? "REFUNDED"
+          : paidTxt.includes("PART")
+            ? "PARTIAL"
+            : transactions.length > 0 || paidTxt.includes("PEND")
+              ? "PENDING"
+              : "IMPORTED";
+
     const statusTxt = statusCol >= 0 ? normalizeWhitespace(row[statusCol]).toUpperCase() : "";
-    const entryStatus: ImportedEntryPreview["entryStatus"] = statusTxt.includes("WITHDR")
+    let entryStatus: ImportedEntryPreview["entryStatus"] = statusTxt.includes("WITHDR")
       ? "WITHDRAWN"
       : statusTxt.includes("PARTNER")
         ? "PARTNER_ONLY"
         : "ACTIVE";
 
+    const warnings = checkDobWarnings(dobIso, dobRaw, categoryName, refDate);
+    if (!categoryName || categoryName === "Uncategorized") {
+      entryStatus = "QUARANTINED";
+      preview.quarantinedEntriesCount++;
+      warnings.push({
+        code: "MISSING_CATEGORY",
+        severity: "ERROR",
+        field: "category",
+        message: "Missing Category / Event — map a Category column or choose a fallback category.",
+      });
+    }
+    if (!phone) {
+      warnings.push({
+        code: "MISSING_PHONE",
+        severity: "WARNING",
+        field: "phone",
+        message: "Missing phone/WhatsApp contact number.",
+      });
+    }
+    if (clubRaw && clubInfo.canonical.toLowerCase() !== clubRaw.toLowerCase()) {
+      warnings.push({
+        code: "CLUB_ALIAS_NORMALIZED",
+        severity: "INFO",
+        field: "club",
+        message: `Club "${clubRaw}" normalized to "${clubInfo.canonical}".`,
+      });
+    }
+
     if (entryStatus === "WITHDRAWN") preview.withdrawnPlayersCount++;
     if (entryStatus === "PARTNER_ONLY") preview.partnerOnlyCount++;
 
-    const warnings = checkDobWarnings(dobIso, dobRaw, categoryName, refDate);
     preview.categoryCounts[categoryName] =
       (preview.categoryCounts[categoryName] ?? 0) + 1;
 
@@ -573,7 +641,7 @@ function parseFlatEntries(
       clubCanonical: clubInfo.canonical,
       clubIsIndependent: clubInfo.isIndependent,
       phone,
-      email: "",
+      email,
       categoryName,
       partnerRawName: null,
       partnerRawPhone: null,
@@ -581,7 +649,7 @@ function parseFlatEntries(
       feeInr,
       feeNote,
       totalPaymentInr: feeInr,
-      paidStatus: transactions.length > 0 ? "PENDING" : "IMPORTED",
+      paidStatus,
       entryStatus,
       transactions,
       warnings,

@@ -1,10 +1,26 @@
 import { NextRequest } from "next/server";
 import { requireAuthResponse } from "@/lib/auth";
-import { runImportPreviewAsync, type ImportKind } from "@/lib/tournament-store";
+import { runImportPreviewWithDiffAsync, type ImportKind } from "@/lib/tournament-store";
+
+function parseColumnMapping(raw: unknown): Record<string, number | null> | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return typeof raw === "object" ? (raw as Record<string, number | null>) : undefined;
+}
 
 async function extractUpload(request: NextRequest): Promise<{
   kind: ImportKind;
   buffer: Buffer;
+  sheetName?: string;
+  headerRowIndex?: number;
+  columnMapping?: Record<string, number | null>;
   referenceDate?: string;
   fuzzyThreshold?: number;
   defaultCategory?: string;
@@ -18,9 +34,14 @@ async function extractUpload(request: NextRequest): Promise<{
       throw new Error("Missing file in multipart form data.");
     }
     const buffer = Buffer.from(await file.arrayBuffer());
+    const hdrRaw = form.get("headerRowIndex");
+    const hdrNum = hdrRaw !== null && hdrRaw !== "" ? Number(hdrRaw) : NaN;
     return {
       kind,
       buffer,
+      sheetName: form.get("sheetName") ? String(form.get("sheetName")) : undefined,
+      headerRowIndex: Number.isFinite(hdrNum) && hdrNum >= 0 ? Math.floor(hdrNum) : undefined,
+      columnMapping: parseColumnMapping(form.get("columnMapping")),
       referenceDate: form.get("referenceDate") ? String(form.get("referenceDate")) : undefined,
       fuzzyThreshold: form.get("fuzzyThreshold") ? Number(form.get("fuzzyThreshold")) : undefined,
       defaultCategory: form.get("defaultCategory") ? String(form.get("defaultCategory")) : undefined,
@@ -30,6 +51,9 @@ async function extractUpload(request: NextRequest): Promise<{
   const body = (await request.json()) as {
     kind: ImportKind;
     base64Data: string;
+    sheetName?: string;
+    headerRowIndex?: number;
+    columnMapping?: Record<string, number | null>;
     referenceDate?: string;
     fuzzyThreshold?: number;
     defaultCategory?: string;
@@ -38,6 +62,9 @@ async function extractUpload(request: NextRequest): Promise<{
   return {
     kind: body.kind ?? "entries",
     buffer: Buffer.from(body.base64Data, "base64"),
+    sheetName: body.sheetName,
+    headerRowIndex: body.headerRowIndex,
+    columnMapping: parseColumnMapping(body.columnMapping),
     referenceDate: body.referenceDate,
     fuzzyThreshold: body.fuzzyThreshold,
     defaultCategory: body.defaultCategory,
@@ -60,12 +87,20 @@ export async function POST(
     if (!["entries", "ranking", "team_rosters"].includes(upload.kind)) {
       return Response.json({ error: "Invalid import kind." }, { status: 400 });
     }
-    const preview = await runImportPreviewAsync(id, upload.kind, upload.buffer, {
-      referenceDate: upload.referenceDate,
-      fuzzyThreshold: upload.fuzzyThreshold,
-      defaultCategory: upload.defaultCategory,
-    });
-    return Response.json({ dryRun: true, kind: upload.kind, preview });
+    const { preview, diff } = await runImportPreviewWithDiffAsync(
+      id,
+      upload.kind,
+      upload.buffer,
+      {
+        sheetName: upload.sheetName,
+        headerRowIndex: upload.headerRowIndex,
+        columnMapping: upload.columnMapping,
+        referenceDate: upload.referenceDate,
+        fuzzyThreshold: upload.fuzzyThreshold,
+        defaultCategory: upload.defaultCategory,
+      },
+    );
+    return Response.json({ dryRun: true, kind: upload.kind, preview, diff });
   } catch (err) {
     return Response.json(
       { error: err instanceof Error ? err.message : "Failed to preview import." },
